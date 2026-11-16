@@ -39,6 +39,21 @@ struct BigJob {
 constexpr size_t q8_1_bytes(int n) { return (size_t) (n / 32) * 36; }
 
 void quantize_q8_1(const float* x, void* q, int n, int rows, void* st);
+// APR "Gyro" Hadamard-folded experts: y = H_block (signs * x) per block of each row of x (rows x width floats).
+// `signs` is the device copy of the width's +/-1 vector (nullptr: identity signs); `block` a power of two dividing width
+void hadamard_rows(const float* x, float* y, int rows, int width, int block, const float* signs, void* st);
+// the same rotation and the q8_1 quantization in one kernel: the folded gate|up input straight from the FFN input
+void quantize_q8_1_rot(const float* x, void* q, int n, int rows, int block, const float* signs, void* st);
+// the same rotation straight to f16 (the tensor-core prompt path reads f16 activations), and the down side's
+// silu(gate)*up rotated to f16
+void rotate_f16(const float* x, void* y, int rows, int width, int block, const float* signs, void* st);
+void swiglu_rot_f16(const float* gu, void* y, int ffs, int pairs, int block, const float* signs, void* st);
+// the folded layers' down input: h = silu(gate) * up rotated by H_block (signs) and quantized to q8_1 into `hq`, a
+// row of 12 q8_1 blocks per pair (kernels.cu's DN_MAXB stride, what moe_down's pre_h branch reads)
+void moe_h_rot(const float* gu, void* hq, int ffs, int pairs, int block, const float* signs, void* st);
+// TQ2_T's step table (32768 uint32, one word a trellis step): built once per device at start, read through MoeW.step
+void build_fold_step_table(void* tab, void* stream);
+void set_fold_step_table(int dev, const void* tab);
 // registers the split twin of a q8_1 activation buffer [q8, q8 + bytes): row r of n columns has its values at
 // tq + r n and its scales at td + r n / 32. Writers into the buffer fill the twin too; the dense kernel reads it
 void q8_twin(const void* q8, size_t bytes, int8_t* tq, float* td);
@@ -297,7 +312,9 @@ void moe_gate_up(const DW& A, size_t sa, const Job* jobs, const int* njobs, int 
 void moe_gate_up_jobs(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_cap, const void* xq, float* gu, void* st);
 // the same with BigJobs (njobs_cap of them at most)
 void moe_gate_up_big(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const void* xq, float* gu, void* st);
-void moe_down_big(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const float* gu, float* part, void* st);
+// pre_hq: the caller's q8_1 h (one row of ffs/32 blocks a pair; `gu` is then only the gate|up rows it sums), or null
+void moe_down_big(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const float* gu, float* part, void* st,
+                  const void* pre_hq = nullptr);
 // the routed experts on the tensor cores (moe_mma.cuh): gate|up from f16 activation rows [token][N]; down from h16, the
 // f16 swiglu rows [pair][ff] that swiglu_h16 writes from gate|up's output
 void moe_gate_up_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* xh, float* gu, void* st);
@@ -315,7 +332,13 @@ void cache_copy(const ExpertCache& ec, int p, const int* list, void* st);
 // pointed back at RAM; from > to: slots [to, from) given back empty); the pool's lent count and hand follow
 void arena_slots(const ExpertCache& ec, int from, int to, void* st);
 // part rows of N from silu(gate) * up of the gu rows
-void moe_down(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const float* gu, float* part, void* st);
+// pre_h: `gu` is not swiglu'd here - the caller already made the q8_1 h (folded layers, see moe_h_rot) into
+// g_moe_hq's layout, and the kernel reads it instead of quantizing the gate|up output itself
+// rot: the folded layer's h is made (silu(gate)*up), rotated by H(rot_block) with rot_signs and quantized inside the
+// down kernel itself - no h buffer, no second launch
+void moe_down(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const float* gu, float* part, void* st,
+              bool pre_h = false, const void* pre_hq = nullptr, bool rot = false, const float* rot_signs = nullptr,
+              int rot_block = 128);
 // T rows of [gate (ffs) | up (ffs)] -> silu(gate) * up as q8_1 rows of ffs (the shared expert)
 void swiglu_stacked_q8_1(const float* gu, void* hq, int ffs, int T, void* st);
 // the weighted sum of the expert rows, read by the ring in place of x when part is not null

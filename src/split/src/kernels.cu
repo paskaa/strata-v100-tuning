@@ -134,7 +134,8 @@ __global__ void k_quantize(const float* x, block_q8_1* q, int n, int8_t* tq, flo
 }
 
 // ---------------------------------------------------------------- jobs of quantized matrix x vectors
-template <ggml_type type> __device__ __forceinline__ float vdot(const void* v, const block_q8_1* y, int kbx, int iqs) {
+template <ggml_type type> __device__ __forceinline__ float vdot(const void* v, const block_q8_1* y, int kbx, int iqs,
+                                                              const uint32_t* step = nullptr) {
     if constexpr (type == GGML_TYPE_Q8_0) return vec_dot_q8_0_q8_1(v, y, kbx, iqs);
     else if constexpr (type == GGML_TYPE_Q4_K) return vec_dot_q4_K_q8_1(v, y, kbx, iqs);
     else if constexpr (type == GGML_TYPE_Q5_K) return vec_dot_q5_K_q8_1(v, y, kbx, iqs);
@@ -159,6 +160,7 @@ template <ggml_type type> __device__ __forceinline__ float vdot(const void* v, c
 #else
     else if constexpr (type == GGML_TYPE_IQ2_S) return vec_dot_iq2_s_q8_1(v, y, kbx, iqs);
 #endif
+    else if constexpr (type == (ggml_type)144) return tq::vec_dot_tqp<(ggml_type)144>(v, y, kbx, iqs, step);
     else if constexpr (type == (ggml_type)147) return tq::vec_dot_tqp<(ggml_type)147>(v, y, kbx, iqs);
     else if constexpr (type == (ggml_type)148) return tq::vec_dot_tqp<(ggml_type)148>(v, y, kbx, iqs);
     else if constexpr (type == (ggml_type)149) return tq::vec_dot_tqp<(ggml_type)149>(v, y, kbx, iqs);
@@ -176,7 +178,7 @@ template <ggml_type type> constexpr int vdr_of() {
     else if constexpr (type == GGML_TYPE_IQ4_XS) return VDR_IQ4_XS_Q8_1_MMVQ;
     else if constexpr (type == GGML_TYPE_IQ3_S) return VDR_IQ3_S_Q8_1_MMVQ;
     else if constexpr (type == GGML_TYPE_IQ3_XXS) return VDR_IQ3_XXS_Q8_1_MMVQ;
-    else if constexpr (type == (ggml_type)147 || type == (ggml_type)148 || type == (ggml_type)149) return 4;
+    else if constexpr (type == (ggml_type)144 || type == (ggml_type)147 || type == (ggml_type)148 || type == (ggml_type)149) return 4;
     else return VDR_IQ2_S_Q8_1_MMVQ;
 }
 
@@ -1090,6 +1092,173 @@ void quantize_q8_1(const float* x, void* q, int n, int rows, void* st) {
     k_quantize<<<dim3((n / 32 + 7) / 8, rows), 256, 0, (cudaStream_t) st>>>(x, (block_q8_1*) q, n, tq, td);
     ck_launch("quantize_q8_1");
 }
+
+// ------------------------------------------------ APR "Gyro" Hadamard-folded experts (see model.cpp's prism.hadamard)
+// y[r][c] = H_block (signs * x)[r][c] per block of `block` values of each row (src/kernels/cpu/hadamard.hpp: the
+// encoder stored W' = W diag(s) H_b^T, so W x = W' (H_b (s x)) and every activation entering a folded weight is
+// rotated before it is quantized). One thread block per (row, block of the row); the butterflies are the CPU's.
+__global__ void k_hadamard_rows(const float* __restrict__ x, float* __restrict__ y, int width,
+                                const float* __restrict__ signs, float scale) {
+    extern __shared__ float hb[];
+    const int n = blockDim.x, i = threadIdx.x;
+    const int col = blockIdx.x * n + i, row = blockIdx.y;
+    const size_t at = (size_t) row * width + col;
+    float v = x[at];
+    if (signs) v *= signs[col];
+    hb[i] = v;
+    for (int len = 1; len < n; len <<= 1) {
+        __syncthreads();
+        if ((i & len) == 0) {
+            const float a = hb[i], c = hb[i + len];
+            hb[i] = a + c;
+            hb[i + len] = a - c;
+        }
+    }
+    __syncthreads();
+    y[at] = hb[i] * scale;
+}
+
+// k_quantize with the Hadamard fold folded in: each 128-value block is rotated in shared memory and quantized in
+// the same kernel, so a folded layer's gate|up input costs one launch and writes one buffer (not three)
+__global__ void k_quantize_rot(const float* __restrict__ x, block_q8_1* __restrict__ q, int n,
+                               const float* __restrict__ signs, float scale) {
+    extern __shared__ float hb[];
+    const int i = threadIdx.x, nb = blockDim.x, row = blockIdx.y, col = blockIdx.x * nb + i;
+    float v = x[(size_t) row * n + col];
+    if (signs) v *= signs[col];
+    hb[i] = v;
+    for (int len = 1; len < nb; len <<= 1) {
+        __syncthreads();
+        if ((i & len) == 0) {
+            const float a = hb[i], c = hb[i + len];
+            hb[i] = a + c;
+            hb[i + len] = a - c;
+        }
+    }
+    __syncthreads();
+    const float h = hb[i] * scale;
+    const int unit = i >> 5, lane = i & 31;
+    const float amax = wmax(fabsf(h)), sm = wsum(h);
+    const float d = amax / 127.0f;
+    block_q8_1& y = q[(size_t) row * (n / 32) + blockIdx.x * (nb / 32) + unit];
+    y.qs[lane] = amax == 0.0f ? 0 : (int8_t) roundf(h / d);
+    if (lane == 0) y.ds = make_half2(__float2half(d), __float2half(sm));
+}
+
+void quantize_q8_1_rot(const float* x, void* q, int n, int rows, int block, const float* signs, void* st) {
+    if (block < 32 || block > 1024 || (block & (block - 1)) || n % block)
+        throw std::runtime_error("quantize_q8_1_rot: the block and the width disagree");
+    const float scale = 1.0f / sqrtf((float) block);
+    k_quantize_rot<<<dim3(n / block, rows), block, block * sizeof(float), (cudaStream_t) st>>>(x, (block_q8_1*) q, n, signs, scale);
+    ck_launch("quantize_q8_1_rot");
+}
+
+void hadamard_rows(const float* x, float* y, int rows, int width, int block, const float* signs, void* st) {
+    if (block < 2 || block > 1024 || (block & (block - 1)) || width % block)
+        throw std::runtime_error("hadamard_rows: the block and the width disagree");
+    const float scale = 1.0f / sqrtf((float) block);
+    k_hadamard_rows<<<dim3(width / block, rows), block, block * sizeof(float), (cudaStream_t) st>>>(x, y, width, signs, scale);
+    ck_launch("hadamard_rows");
+}
+
+// The down side of a folded layer: h = silu(gate) * up (ffs wide per pair) rotated and quantized to q8_1 in one pass,
+// the k_moe_h layout (hq[pair][unit]) so the down kernels' pre-quantized-h branch reads it. One thread block per
+// (pair, block of the FF width); a warp is one 32-value q8_1 unit, so the amax/sum are warp reductions.
+__global__ void k_swiglu_h_rot(const float* __restrict__ gu, block_q8_1* __restrict__ hq, int ffs,
+                              const float* __restrict__ signs, float scale) {
+    extern __shared__ float hb[];
+    const int n = blockDim.x, i = threadIdx.x, col = blockIdx.x * n + i, pair = blockIdx.y;
+    const float* g = gu + (size_t) pair * 2 * ffs;
+    const float x = g[col];
+    float v = (x / (1.0f + __expf(-x))) * g[ffs + col];
+    if (signs) v *= signs[col];
+    hb[i] = v;
+    for (int len = 1; len < n; len <<= 1) {
+        __syncthreads();
+        if ((i & len) == 0) {
+            const float a = hb[i], c = hb[i + len];
+            hb[i] = a + c;
+            hb[i + len] = a - c;
+        }
+    }
+    __syncthreads();
+    const float h = hb[i] * scale;
+    const int unit = i >> 5, lane = i & 31;
+    const float amax = wmax(fabsf(h)), sm = wsum(h);
+    const float d = amax / 127.0f;
+    block_q8_1& y = hq[(size_t) pair * DN_MAXB + blockIdx.x * (n / 32) + unit];   // g_moe_hq's row stride
+    y.qs[lane] = amax == 0.0f ? 0 : (int8_t) roundf(h / d);
+    if (lane == 0) y.ds = make_half2(__float2half(d), __float2half(sm));
+}
+
+// The prompt path's folded activations: the same rotation as quantize_q8_1_rot / moe_h_rot but straight to f16, which
+// is what the tensor-core kernels read (moe_gate_up_mma takes f16 activations, swiglu_h16 the f16 h)
+__global__ void k_rot_f16(const float* __restrict__ x, __half* __restrict__ y, int n, const float* __restrict__ signs,
+                          float scale) {
+    extern __shared__ float hb[];
+    const int i = threadIdx.x, nb = blockDim.x, row = blockIdx.y, col = blockIdx.x * nb + i;
+    float v = x[(size_t) row * n + col];
+    if (signs) v *= signs[col];
+    hb[i] = v;
+    for (int len = 1; len < nb; len <<= 1) {
+        __syncthreads();
+        if ((i & len) == 0) {
+            const float a = hb[i], c = hb[i + len];
+            hb[i] = a + c;
+            hb[i + len] = a - c;
+        }
+    }
+    __syncthreads();
+    y[(size_t) row * n + col] = __float2half_rn(hb[i] * scale);
+}
+
+void rotate_f16(const float* x, void* y, int rows, int width, int block, const float* signs, void* st) {
+    const float scale = 1.0f / sqrtf((float) block);
+    k_rot_f16<<<dim3(width / block, rows), block, block * sizeof(float), (cudaStream_t) st>>>(
+        x, (__half*) y, width, signs, scale);
+    ck_launch("rotate_f16");
+}
+
+// h = silu(gate) * up (a pair's ffs values) rotated by H_block and written as f16, for a folded layer's down product
+__global__ void k_swiglu_rot_f16(const float* __restrict__ gu, __half* __restrict__ y, int ffs,
+                                 const float* __restrict__ signs, float scale) {
+    extern __shared__ float hb[];
+    const int i = threadIdx.x, nb = blockDim.x, pair = blockIdx.y, col = blockIdx.x * nb + i;
+    const float* g = gu + (size_t) pair * 2 * ffs;
+    const float x = g[col];
+    float v = (x / (1.0f + __expf(-x))) * g[ffs + col];
+    if (signs) v *= signs[col];
+    hb[i] = v;
+    for (int len = 1; len < nb; len <<= 1) {
+        __syncthreads();
+        if ((i & len) == 0) {
+            const float a = hb[i], c = hb[i + len];
+            hb[i] = a + c;
+            hb[i + len] = a - c;
+        }
+    }
+    __syncthreads();
+    y[(size_t) pair * ffs + col] = __float2half_rn(hb[i] * scale);
+}
+
+void swiglu_rot_f16(const float* gu, void* y, int ffs, int pairs, int block, const float* signs, void* st) {
+    const float scale = 1.0f / sqrtf((float) block);
+    k_swiglu_rot_f16<<<dim3(ffs / block, pairs), block, block * sizeof(float), (cudaStream_t) st>>>(
+        gu, (__half*) y, ffs, signs, scale);
+    ck_launch("swiglu_rot_f16");
+}
+
+// the pre-quantized h of `pairs` pairs (gu: [pairs][gate | up], ffs wide each) for a folded layer's down kernels
+void moe_h_rot(const float* gu, void* hq, int ffs, int pairs, int block, const float* signs, void* st) {
+    if (block < 32 || block > 1024 || (block & (block - 1)) || ffs % block)
+        throw std::runtime_error("moe_h_rot: the block and the FF slice disagree");
+    const float scale = 1.0f / sqrtf((float) block);
+    k_swiglu_h_rot<<<dim3(ffs / block, pairs), block, block * sizeof(float), (cudaStream_t) st>>>(
+        gu, (block_q8_1*) hq, ffs, signs, scale);
+    ck_launch("moe_h_rot");
+}
+
+
 
 #endif
 #if FNX_KPART == 1
@@ -2183,29 +2352,47 @@ void router_route(const float* W, const float* x, float* logits, int T, int* top
 #endif
 #if FNX_KPART == 2
 namespace {
+// the fold's step table, one per device (filled by the engine at start): moe_mm reads it into every MoeW it makes
+const uint32_t* g_step[8] = {};
+}  // namespace
+
+void build_fold_step_table(void* tab, void* stream) {
+    tq::k_tq_make_step_table<<<(32768 + 255) / 256, 256, 0, (cudaStream_t) stream>>>((uint32_t*) tab);
+    ck_launch("fold step table");
+}
+
+void set_fold_step_table(int dev, const void* tab) {
+    if (dev >= 0 && dev < 8) g_step[dev] = (const uint32_t*) tab;
+}
+
+namespace {
 void moe_mm(bool down, const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const void* in, void* out,
-            void* st, int tt = 0) {
+            void* st, int tt = 0, bool pre_h = false, const void* pre_hq = nullptr, bool rot = false,
+            const float* rot_signs = nullptr, int rot_block = 128) {
     const int T = tt ? tt : njobs_max / TOPK;   // the most rows a job has
-    const MoeW w{(const char*) A.p, sa, A.row_bytes, A.n_out, A.n_in, A.ep};
+    int dev = 0;
+    cudaGetDevice(&dev);
+    const MoeW w{(const char*) A.p, sa, A.row_bytes, A.n_out, A.n_in, A.ep, (dev >= 0 && dev < 8) ? g_step[dev] : nullptr};
     cudaStream_t s = (cudaStream_t) st;
     switch (A.type) {
         case T_Q4_K:
-            if (down) moe_launch<GGML_TYPE_Q4_K>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T);
+            if (down) moe_launch<GGML_TYPE_Q4_K>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T, pre_h, pre_hq, rot, rot_signs, rot_block);
             else gu_q4k_launch(T, w, jobs, njobs, njobs_max, (const block_q8_1*) in, (float*) out, s);
             break;
-        case T_Q5_K: moe_launch<GGML_TYPE_Q5_K>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
-        case T_Q5_1: moe_launch<GGML_TYPE_Q5_1>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
-        case T_Q5_0: moe_launch<GGML_TYPE_Q5_0>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
-        case T_Q4_0: moe_launch<GGML_TYPE_Q4_0>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
-        case T_Q8_0: moe_launch<GGML_TYPE_Q8_0>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
-        case T_IQ4_NL: moe_launch<GGML_TYPE_IQ4_NL>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
-        case T_IQ4_XS: moe_launch<GGML_TYPE_IQ4_XS>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
-        case T_IQ3_S: moe_launch<GGML_TYPE_IQ3_S>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
-        case T_IQ3_XXS: moe_launch<GGML_TYPE_IQ3_XXS>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
-        case T_IQ2_S: moe_launch<GGML_TYPE_IQ2_S>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
-        case T_TQP5: moe_launch<(ggml_type)147>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
-        case T_TQP6: moe_launch<(ggml_type)148>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
-        case T_TQP7: moe_launch<(ggml_type)149>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
+        case T_Q5_K: moe_launch<GGML_TYPE_Q5_K>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T, pre_h, pre_hq, rot, rot_signs, rot_block); break;
+        case T_Q5_1: moe_launch<GGML_TYPE_Q5_1>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T, pre_h, pre_hq, rot, rot_signs, rot_block); break;
+        case T_Q5_0: moe_launch<GGML_TYPE_Q5_0>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T, pre_h, pre_hq, rot, rot_signs, rot_block); break;
+        case T_Q4_0: moe_launch<GGML_TYPE_Q4_0>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T, pre_h, pre_hq, rot, rot_signs, rot_block); break;
+        case T_Q8_0: moe_launch<GGML_TYPE_Q8_0>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T, pre_h, pre_hq, rot, rot_signs, rot_block); break;
+        case T_IQ4_NL: moe_launch<GGML_TYPE_IQ4_NL>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T, pre_h, pre_hq, rot, rot_signs, rot_block); break;
+        case T_IQ4_XS: moe_launch<GGML_TYPE_IQ4_XS>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T, pre_h, pre_hq, rot, rot_signs, rot_block); break;
+        case T_IQ3_S: moe_launch<GGML_TYPE_IQ3_S>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T, pre_h, pre_hq, rot, rot_signs, rot_block); break;
+        case T_IQ3_XXS: moe_launch<GGML_TYPE_IQ3_XXS>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T, pre_h, pre_hq, rot, rot_signs, rot_block); break;
+        case T_IQ2_S: moe_launch<GGML_TYPE_IQ2_S>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T, pre_h, pre_hq, rot, rot_signs, rot_block); break;
+        case T_TQ2_T: moe_launch<(ggml_type)144>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T, pre_h, pre_hq, rot, rot_signs, rot_block); break;
+        case T_TQP5: moe_launch<(ggml_type)147>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T, pre_h, pre_hq, rot, rot_signs, rot_block); break;
+        case T_TQP6: moe_launch<(ggml_type)148>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T, pre_h, pre_hq, rot, rot_signs, rot_block); break;
+        case T_TQP7: moe_launch<(ggml_type)149>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T, pre_h, pre_hq, rot, rot_signs, rot_block); break;
         default: throw std::runtime_error("moe: expert type " + std::to_string(A.type) + " not handled");
     }
     ck_launch(down ? "moe_down" : "moe_gate_up");
@@ -2255,6 +2442,7 @@ void moe_gate_up(const DW& A, size_t sa, const Job* jobs, const int* njobs, int 
         case T_IQ3_S: gu_sd_launch<GGML_TYPE_IQ3_S>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
         case T_IQ3_XXS: gu_sd_launch<GGML_TYPE_IQ3_XXS>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
         case T_IQ2_S: gu_sd_launch<GGML_TYPE_IQ2_S>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
+        case T_TQ2_T: gu_sd_launch<(ggml_type)144>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
         case T_TQP5: gu_sd_launch<(ggml_type)147>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
         case T_TQP6: gu_sd_launch<(ggml_type)148>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
         case T_TQP7: gu_sd_launch<(ggml_type)149>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
@@ -2264,31 +2452,34 @@ void moe_gate_up(const DW& A, size_t sa, const Job* jobs, const int* njobs, int 
 }
 namespace {
 void moe_mm_big(bool down, const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const void* in, void* out,
-                void* st) {
-    const MoeW w{(const char*) A.p, sa, A.row_bytes, A.n_out, A.n_in, A.ep};
+                void* st, const void* pre_hq = nullptr) {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    const MoeW w{(const char*) A.p, sa, A.row_bytes, A.n_out, A.n_in, A.ep, (dev >= 0 && dev < 8) ? g_step[dev] : nullptr};
     cudaStream_t s = (cudaStream_t) st;
     switch (A.type) {
         case T_Q4_K:
-            if (down) moe_launch_big<GGML_TYPE_Q4_K>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s);
+            if (down) moe_launch_big<GGML_TYPE_Q4_K>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s, (const block_q8_1*) pre_hq);
             else {
                 if (w.ncols != N || w.row_a != (size_t) N / 256 * 144) throw std::runtime_error("moe gate|up q4_K: row layout");
                 k_moe_gu_q4k_big<<<dim3((w.nrows + Q4K_ROWS - 1) / Q4K_ROWS, njobs_cap), Q4K_THREADS, 0, s>>>(w, jobs, njobs,
                                                                                                          (const block_q8_1*) in, (float*) out);
             }
             break;
-        case T_Q5_K: moe_launch_big<GGML_TYPE_Q5_K>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
-        case T_Q5_1: moe_launch_big<GGML_TYPE_Q5_1>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
-        case T_Q5_0: moe_launch_big<GGML_TYPE_Q5_0>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
-        case T_Q4_0: moe_launch_big<GGML_TYPE_Q4_0>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
-        case T_Q8_0: moe_launch_big<GGML_TYPE_Q8_0>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
-        case T_IQ4_NL: moe_launch_big<GGML_TYPE_IQ4_NL>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
-        case T_IQ4_XS: moe_launch_big<GGML_TYPE_IQ4_XS>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
-        case T_IQ3_S: moe_launch_big<GGML_TYPE_IQ3_S>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
-        case T_IQ3_XXS: moe_launch_big<GGML_TYPE_IQ3_XXS>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
-        case T_IQ2_S: moe_launch_big<GGML_TYPE_IQ2_S>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
-        case T_TQP5: moe_launch_big<(ggml_type)147>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
-        case T_TQP6: moe_launch_big<(ggml_type)148>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
-        case T_TQP7: moe_launch_big<(ggml_type)149>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
+        case T_Q5_K: moe_launch_big<GGML_TYPE_Q5_K>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s, (const block_q8_1*) pre_hq); break;
+        case T_Q5_1: moe_launch_big<GGML_TYPE_Q5_1>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s, (const block_q8_1*) pre_hq); break;
+        case T_Q5_0: moe_launch_big<GGML_TYPE_Q5_0>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s, (const block_q8_1*) pre_hq); break;
+        case T_Q4_0: moe_launch_big<GGML_TYPE_Q4_0>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s, (const block_q8_1*) pre_hq); break;
+        case T_Q8_0: moe_launch_big<GGML_TYPE_Q8_0>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s, (const block_q8_1*) pre_hq); break;
+        case T_IQ4_NL: moe_launch_big<GGML_TYPE_IQ4_NL>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s, (const block_q8_1*) pre_hq); break;
+        case T_IQ4_XS: moe_launch_big<GGML_TYPE_IQ4_XS>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s, (const block_q8_1*) pre_hq); break;
+        case T_IQ3_S: moe_launch_big<GGML_TYPE_IQ3_S>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s, (const block_q8_1*) pre_hq); break;
+        case T_IQ3_XXS: moe_launch_big<GGML_TYPE_IQ3_XXS>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s, (const block_q8_1*) pre_hq); break;
+        case T_IQ2_S: moe_launch_big<GGML_TYPE_IQ2_S>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s, (const block_q8_1*) pre_hq); break;
+        case T_TQ2_T: moe_launch_big<(ggml_type)144>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s, (const block_q8_1*) pre_hq); break;
+        case T_TQP5: moe_launch_big<(ggml_type)147>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s, (const block_q8_1*) pre_hq); break;
+        case T_TQP6: moe_launch_big<(ggml_type)148>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s, (const block_q8_1*) pre_hq); break;
+        case T_TQP7: moe_launch_big<(ggml_type)149>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s, (const block_q8_1*) pre_hq); break;
         default: throw std::runtime_error("moe: expert type " + std::to_string(A.type) + " not handled");
     }
     ck_launch(down ? "moe_down (big jobs)" : "moe_gate_up (big jobs)");
@@ -2298,15 +2489,17 @@ void moe_mm_big(bool down, const DW& A, size_t sa, const BigJob* jobs, const int
 void moe_gate_up_big(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const void* xq, float* gu, void* st) {
     moe_mm_big(false, A, sa, jobs, njobs, njobs_cap, xq, gu, st);
 }
-void moe_down_big(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const float* gu, float* part, void* st) {
-    moe_mm_big(true, A, sa, jobs, njobs, njobs_cap, gu, part, st);
+void moe_down_big(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const float* gu, float* part, void* st,
+                  const void* pre_hq) {
+    moe_mm_big(true, A, sa, jobs, njobs, njobs_cap, gu, part, st, pre_hq);
 }
 
 void moe_gate_up_jobs(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_cap, const void* xq, float* gu, void* st) {
     moe_mm(false, A, sa, jobs, njobs, njobs_cap, xq, gu, st, MAXT);
 }
-void moe_down(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const float* gu, float* part, void* st) {
-    moe_mm(true, A, sa, jobs, njobs, njobs_max, gu, part, st);
+void moe_down(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const float* gu, float* part, void* st,
+              bool pre_h, const void* pre_hq, bool rot, const float* rot_signs, int rot_block) {
+    moe_mm(true, A, sa, jobs, njobs, njobs_max, gu, part, st, 0, pre_h, pre_hq, rot, rot_signs, rot_block);
 }
 void swiglu_stacked_q8_1(const float* gu, void* hq, int ffs, int T, void* st) {
     int8_t* tq;

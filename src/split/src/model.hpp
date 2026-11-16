@@ -59,10 +59,11 @@ constexpr int PLE_LAYER = 1, PLE_ORDERS = 3, PLE_HEADS = 16, PLE_DIM = 160;
 namespace fnx {
 
 static_assert(ncard_ok(NCARD), "FNX_NCARD: 2, 3, 4, 6 or 8 cards (card_split.hpp, ncard_ok)");
-// the widest FF slice a card gets: FF in whole 32-value blocks, the first cards one block wider when they do not divide
-// evenly (card_split.hpp's ff_lo / ff_hi, checked against this in Model::Model): what the down kernels' per-card
-// buffers are sized for. 320 on two cards, 224 on three, 160 on four, 128 on six, 96 on eight
-constexpr int FF_CARD_MAX = (FF + 32 * NCARD - 1) / (32 * NCARD) * 32;
+// the widest FF slice a card gets: FF in whole 128-value blocks, the first cards one block wider when they do not divide
+// evenly (Model::Model splits 32s, or 128s for pair-trellis down experts; card_split.hpp's ff_lo / ff_hi, checked
+// against this in Model::Model): what the down kernels' per-card buffers are sized for. 384 on two cards, 256 on
+// three, 256 on four, 128 on six and eight (was 320/224/160/128/96 at 32: only larger now)
+constexpr int FF_CARD_MAX = (FF + 128 * NCARD - 1) / (128 * NCARD) * 128;
 // the shared expert's FF slice on a card, at most, for its fused path inside the routed launches (dense.cuh)
 constexpr int SH_MAXF = FF_CARD_MAX > 256 ? FF_CARD_MAX : 256;
 static_assert(NQH % NCARD == 0, "the attention's query heads split evenly over the cards");
@@ -118,6 +119,9 @@ struct ExpertCache {
 };
 
 struct LayerW {
+    // this layer's FF slice on this card: the down experts' columns are 128-granular, so 640 does not halve - the
+    // split alternates per layer (even layers give card 0 three blocks, odd layers two) and the two cards end even
+    int ff0 = 0, ff1 = 0;
     // copied
     const float* hc_norm[2] = {};      // attn, ffn: [hc*n] f32
     Q8S hc_down[2];                    // [LR][D]
@@ -250,6 +254,18 @@ struct Model {
     double yarn_factor = 0;   // the GGUF's own YaRN (rope.scaling.type yarn): its factor, 0 for none
     int yarn_orig = 0;        // and its original_context_length, 0 when it names none (choose_rope, src/rope.hpp)
     int vocab = 0;
+    // APR "Gyro": the routed experts' Hadamard fold (prism.hadamard.* in the GGUF). The encoder stored every expert's
+    // weight as W' = W diag(s) H_b^T, so an activation entering a folded weight is rotated first: H_b (s x) per block
+    // of b values (include/strata/kernels/cpu/hadamard.hpp). Signs are one +/-1 vector per input width, on the device
+    // (managed: the same table both cards read).
+    int had_block = 0;                 // 0: no folded experts
+    std::vector<uint8_t> had_roles;    // per layer: bit 0 gate|up folded, bit 1 down folded
+    float* had_signs_gu = nullptr;     // N values (gate|up input), managed - the prefill path reads these
+    float* had_signs_dn = nullptr;     // FF values (down input), managed
+    std::vector<float> had_gu_host, had_dn_host;   // the same tables on the host: each card gets a plain device copy
+                                                   // (managed memory is slow inside a captured window graph)
+    bool had_gu(int l) const { return had_block != 0 && (had_roles[(size_t) l] & 1u) != 0; }
+    bool had_dn(int l) const { return had_block != 0 && (had_roles[(size_t) l] & 2u) != 0; }
     // [NL][NEXP]: the routed experts in VRAM at the start (empty: all, no ExpertCache). FNX_EXPERT_RAM_GIB=G (default 3;
     // off: no cache) leaves the coldest G GiB of them (whole experts, all cards' slices) out, ranked by
     // FNX_EXPERT_PROFILE (FNX_ROUTE_COUNT's tallies; default data/expert-routes.bin)

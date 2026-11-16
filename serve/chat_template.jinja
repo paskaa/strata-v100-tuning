@@ -64,9 +64,9 @@
         {{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort ~ '. Supported types are xhigh (default), medium, and low.') }}
     {%- endif %}
     {%- if resolved_reasoning_effort == 'xhigh' %}
-        {%- set reasoning_instructions = 'Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.' %}
+        {%- set reasoning_instructions = '思考强度设为最高。请仔细推敲任务、检验关键假设、考虑可行替代方案，思考过程与回答一律使用中文，并优先保证正确性、一致性与清晰度。' %}
     {%- elif resolved_reasoning_effort == 'low' %}
-        {%- set reasoning_instructions = 'Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.' %}
+        {%- set reasoning_instructions = '思考强度设为低。请用中文简要思考，直接给出结论，不作多余展开。' %}
     {%- endif %}
 {%- endif %}
 {%- if tools and tools is iterable and tools is not mapping %}
@@ -74,13 +74,13 @@
     {%- if reasoning_instructions %}
         {{- reasoning_instructions + '\n\n' }}
     {%- endif %}
-    {{- "# Tools\n\nYou have access to the following functions:\n\n<tools>" }}
+    {{- "# 工具\n\n你可以使用以下函数：\n\n<tools>" }}
     {%- for tool in tools %}
         {{- "\n" }}
         {{- tool | tojson }}
     {%- endfor %}
     {{- "\n</tools>" }}
-    {{- '\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>' }}
+    {{- '\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\n提醒（以下格式要求必须严格遵守）：\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- 如需为函数调用补充推理，请一律用中文写在函数调用之前，不要写在之后\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>' }}
     {%- if merged_system %}
         {{- '\n\n' + merged_system }}
     {%- endif %}

@@ -181,7 +181,13 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         own_event(b->ev0);
         ck(cudaEventCreate(&b->ev1), "event");
         own_event(b->ev1);
-        const int P = MAXT * TOPK, ffs = w.ff1 - w.ff0;
+        if (m_.had_block) {   // the fold's cross-stream events: its own pair, never the shared expert's
+            ck(cudaEventCreateWithFlags(&b->fold_fork, cudaEventDisableTiming), "fold event");
+            own_event(b->fold_fork);
+            ck(cudaEventCreateWithFlags(&b->fold_join, cudaEventDisableTiming), "fold event");
+            own_event(b->fold_join);
+        }
+        const int P = MAXT * TOPK, ffs = FF_CARD_MAX;   // the widest layer's slice (layers alternate, model.hpp's LayerW)
         b->R = dalloc<float>((size_t) MAXT * D);
         b->mixed = dalloc<float>((size_t) MAXT * N);
         b->bo_a = dalloc<float>((size_t) MAXT * N);
@@ -197,6 +203,27 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             hc_preset_barrier(b->hcs, (unsigned) n);
         }
         b->xq = dalloc<uint8_t>((size_t) P * q8_1_bytes(N));
+        if (m_.had_block) {   // folded experts: the rotated activation and its q8_1
+            b->xrot = dalloc<float>((size_t) MAXT * N);
+            b->xq_rot = dalloc<uint8_t>((size_t) P * q8_1_bytes(N));
+            b->hq_rot = dalloc<uint8_t>((size_t) P * 12 * 36);   // 12 = the down kernels' DN_MAXB
+            // off by default: the 128 KiB table does not stay in L1 and measured 84-87 tok/s against the 4 KiB
+            // codebook's 94-98 (each step-table read went to L2). FNX_TQ_STEP_TABLE=1 keeps it for experiments.
+            if (m_.had_block && std::getenv("FNX_TQ_STEP_TABLE")) {   // TQ2_T's step table: one word a trellis step
+                uint32_t* tab = nullptr;
+                ck(cudaMalloc((void**) &tab, sizeof(uint32_t) * 32768), "fold step table");
+                build_fold_step_table(tab, nullptr);
+                ck(cudaGetLastError(), "fold step table");
+                set_fold_step_table(b->dev, tab);
+                b->step_tab = tab;
+            }
+            if (!m_.had_gu_host.empty()) {
+                ck(cudaMalloc((void**) &b->signs_gu, sizeof(float) * N), "fold signs (gate|up)");
+                ck(cudaMemcpy(b->signs_gu, m_.had_gu_host.data(), sizeof(float) * N, cudaMemcpyHostToDevice), "fold signs copy");
+                ck(cudaMalloc((void**) &b->signs_dn, sizeof(float) * FF), "fold signs (down)");
+                ck(cudaMemcpy(b->signs_dn, m_.had_dn_host.data(), sizeof(float) * FF, cudaMemcpyHostToDevice), "fold signs copy");
+            }
+        }
         b->qkvz = dalloc<float>((size_t) MAXT * (w.conv_ch() + w.nv() * HS));
         b->ab = dalloc<float>((size_t) MAXT * 2 * w.nv());
         b->gdn_scratch = dalloc<float>(gdn_scratch_floats(w.nv()));
@@ -469,6 +496,18 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     }
 }
 
+// after a draft layer's ring sum or logits met a NaN: clear the cards' error words (ring reads write them with
+// atomicOr, so the one bit a NaN set would otherwise mark every later window) and wait for the clears. The draft layer's
+// cells themselves are no state: the next draft reads the main model's rows (or its own previous rows, all rewritten
+// within that draft), so nothing else needs resetting for the engine to decode on
+void Engine::clear_ring_err() {
+    for (CardBuf* b : cb_) {
+        ck(cudaSetDevice(b->dev), "set");
+        ck(cudaMemset(b->ring.err, 0, 4), "ring err clear");
+        ck(cudaDeviceSynchronize(), "ring err clear sync");
+    }
+}
+
 void Engine::clear_rings() {
     for (CardBuf* b : cb_) { ck(cudaSetDevice(b->dev), "set"); ck(cudaDeviceSynchronize(), "ring clear sync"); }
     for (int c = 0; c < NCARD; ++c) {
@@ -645,12 +684,19 @@ void Engine::arena_set(int w) {
                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 }
 
+int Engine::arena_top_in_use() const {
+    int top = arena_base_;
+    for (const LaneHost& L : lanes_) {
+        for (int pg : L.pages) top = std::max(top, pg + 1);
+        if (L.arena_block) top = std::max(top, L.block0 + L.block_n);   // kept lent for the engine's life
+    }
+    return top;
+}
+
 void Engine::arena_reclaim(double hold_s) {
     if (!arena_cap_ || arena_w_ == arena_base_) return;
     if (std::chrono::duration<double>(std::chrono::steady_clock::now() - arena_last_lend_).count() < hold_s) return;
-    int top = arena_base_;
-    for (const LaneHost& L : lanes_)
-        for (int pg : L.pages) top = std::max(top, pg + 1);
+    const int top = arena_top_in_use();
     if (top < arena_w_) arena_set(top);
 }
 
@@ -659,9 +705,7 @@ void Engine::arena_reclaim(double hold_s) {
 void Engine::arena_churn() {
     static const bool on = env_flag("FNX_ARENA_CHURN");
     if (!on || !arena_cap_) return;
-    int top = arena_base_;
-    for (const LaneHost& L : lanes_)
-        for (int pg : L.pages) top = std::max(top, pg + 1);
+    const int top = arena_top_in_use();
     arena_set(std::min(arena_cap_, std::max(arena_w_, top) + ARENA_STEP));
     arena_set(top);
 }
@@ -774,9 +818,11 @@ int Engine::add_lane() {
             break;
         }
     // an arena lends the run at its top (a lane's block stays as long as the engine: those slots stay lent)
+    bool from_arena = false;
     if (start < 0 && arena_w_ + n <= arena_cap_) {
         start = arena_w_;
         arena_set(arena_w_ + n);
+        from_arena = true;
         std::fprintf(stderr, "fnx: arena: lane %zu's block at pages %d..%d, lent for good (no run of %d free pages below)\n", lanes_.size(),
                      start, start + n - 1, n);
     }
@@ -786,6 +832,7 @@ int Engine::add_lane() {
     LaneHost h;
     h.block0 = start;
     h.block_n = n;
+    h.arena_block = from_arena;
     lanes_.push_back(h);
     for (int c = 0; c < NCARD; ++c) {
         CardBuf& b = *cb_[c];
@@ -817,6 +864,95 @@ int Engine::add_lane() {
         b.lanes.push_back(L);
     }
     return (int) lanes_.size() - 1;
+}
+
+// the LAST lane's block, states and pages return to the pool (lane indices are a contiguous prefix, so only the last
+// can go). Its LaneDev's page table and control buffer were dalloc()ed and stay owned by ~Engine (own_dev has no
+// unown), so they are NOT freed here; the block's pool pages go back to free_pages_ unless the arena lent them
+// ("lent for good"). Caller must leave the lane idle: no window committed, no pending rows.
+void Engine::remove_lane() {
+    if (lanes_.size() <= 1) throw std::runtime_error("remove_lane: lane 0 stays");
+    if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("remove_lane: a window is not committed");
+    const LaneHost& h = lanes_.back();
+    if (h.block0 < 0) throw std::runtime_error("remove_lane: lane block not set");
+    for (int c = 0; c < NCARD; ++c) {
+        CardBuf& b = *cb_[c];
+        ck(cudaSetDevice(b.dev), "set");
+        if (b.lanes.empty()) throw std::runtime_error("remove_lane: no card lanes to drop");
+        b.lanes.pop_back();   // its pt/ctl stay owned by ~Engine; the block's pool pages are the pool's again
+    }
+    const int hblock_n = h.block_n;   // h is lanes_.back(): pop_back() dangles it, so take what the log needs first
+    const bool harena = h.arena_block;
+    // its conversation's pages too (the doc says they come back with the lane; without them they leave free_pages_ for
+    // good, and the pool runs out of its own pages and has to lend the arena's slots sooner than it needs to)
+    for (int p : h.pages) free_pages_.push_back(p);
+    if (!h.arena_block)
+        for (int p = h.block0; p < h.block0 + h.block_n; ++p) free_pages_.push_back(p);
+    std::sort(free_pages_.begin(), free_pages_.end(), std::greater<int>());
+    lanes_.pop_back();
+    // the dropped lane may have been current: its pos/tag/history now dangle, so park on lane 0 with lane 0's own state
+    // (a later use_lane(0) would see cur_ == 0 and return without restoring anything, and then generate() runs on the
+    // dropped lane's pos/history — a verify at the wrong place, an EOS read off the end, one token and "done")
+    if (cur_ >= (int) lanes_.size()) {
+        LaneHost& now = lanes_[0];
+        pos_ = now.pos;
+        tag_ = now.tag;
+        history_ = std::move(now.history);
+        now.history.clear();
+        cur_ = 0;
+        for (CardBuf* b : cb_) card_lane(*b, b->lanes[0]);
+    }
+    std::fprintf(stderr, "sfnx: remove_lane: dropped lane %zu (%d pages%s)\n", lanes_.size(), hblock_n, harena ? ", arena block kept" : "");
+}
+
+void Engine::audit_pages(const char* where) const {
+    const int top = arena_w_ > 0 ? arena_w_ : cb_[0]->n_pages;   // the pages live now: below the pool's top
+    std::vector<int> own((size_t) std::max(top, 0), -1);   // -1: nothing holds it, 0: the pool's free pages, 1 + the lane
+    const auto held = [&](int o) -> std::string { return o < 0 ? "unheld" : (o == 0 ? "the pool's free pages" : "lane " + std::to_string(o - 1)); };
+    const auto take = [&](const char* who, int lane, int p) {
+        if (p < 0 || p >= top) {
+            std::fprintf(stderr, "sfnx: PAGE AUDIT (%s): %s wants page %d, outside the pool's top %d (%d lanes, %zu free)\n", where, who, p, top,
+                         (int) lanes_.size(), free_pages_.size());
+            throw std::runtime_error("page audit: a page outside the pool's top");
+        }
+        const int o = own[(size_t) p];
+        if (o != -1) {
+            std::fprintf(stderr, "sfnx: PAGE AUDIT (%s): page %d is held by %s and %s (%d lanes, %zu free)\n", where, p, held(o).c_str(), who, (int) lanes_.size(),
+                         free_pages_.size());
+            throw std::runtime_error("page audit: a page held twice");
+        }
+        own[(size_t) p] = lane < 0 ? 0 : lane + 1;
+    };
+    for (int p : free_pages_) take("the pool's free pages", -1, p);
+    for (int i = 0; i < (int) lanes_.size(); ++i) {
+        const LaneHost& L = lanes_[(size_t) i];
+        const std::string who = "lane " + std::to_string(i) + "'s ";
+        for (int p : L.pages) take((who + "conversation").c_str(), i, p);
+        for (int p = L.block0; p < L.block0 + L.block_n; ++p) take((who + "state block").c_str(), i, p);
+    }
+    for (int c = 0; c < NCARD; ++c)
+        if ((int) cb_[c]->lanes.size() != (int) lanes_.size()) {
+            std::fprintf(stderr, "sfnx: PAGE AUDIT (%s): card %d holds %zu lane tables for %d lanes\n", where, c, cb_[c]->lanes.size(), (int) lanes_.size());
+            throw std::runtime_error("page audit: a card's lane tables do not line up");
+        }
+    // a lane's device page table must say the same as its host pages: a kernel addressing a page through a stale entry
+    // reads another lane's K/V
+    for (int i = 0; i < (int) lanes_.size(); ++i) {
+        const LaneHost& L = lanes_[(size_t) i];
+        const size_t n = L.pages.size();
+        if (!n) continue;
+        std::vector<int> dev(n);
+        for (int c = 0; c < NCARD; ++c) {
+            ck(cudaSetDevice(cb_[c]->dev), "audit set");
+            ck(cudaMemcpy(dev.data(), cb_[c]->lanes[(size_t) i].pt, n * sizeof(int), cudaMemcpyDeviceToHost), "audit page table");
+            for (size_t q = 0; q < n; ++q)
+                if (dev[(size_t) q] != L.pages[(size_t) q]) {
+                    std::fprintf(stderr, "sfnx: PAGE AUDIT (%s): card %d, lane %d's page table entry %zu is %d, its host page %d\n", where, c, i, q,
+                                 dev[(size_t) q], L.pages[(size_t) q]);
+                    throw std::runtime_error("page audit: a lane's page table disagrees");
+                }
+        }
+    }
 }
 
 // the token rows into each of the HC streams, and the PLE rows
@@ -942,13 +1078,19 @@ void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint1
 // routed gate|up's launches on Q4_K layers, else on the second stream beside the router), the routing and the routed
 // experts, the weighted sum across the cards into b.bo_f
 void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW& L, float* R, const int* ctl) {
-    const int P = T * TOPK, ffs = w.ff1 - w.ff0;
+    // FNX_HAD_MODE: 1 rotates only the gate|up input, 2 only the down input, 3 (default) both - the fold's two
+    // sides are separable while it is being brought up (a partial rotation is wrong, but it tells the two apart)
+    static const int had_mode = [] {
+        const char* e = std::getenv("FNX_HAD_MODE");
+        return e ? std::atoi(e) : 3;
+    }();
+    const int P = T * TOPK, ffs = L.ff1 - L.ff0;   // this layer's slice
     hc_read(R, b.bo_a, b.inj_a, L.hc_norm[1], L.hc_down[1], L.hc_up[1], L.hc_inj[1], m_.eps, b.mixed, b.inj_f, b.hcs, b.ring.err, T, b.st, b.xq);
     // the shared expert (rows P + t of part): its gate|up in the router's launch and its swiglu and down in the routed
     // gate|up's (Q4_K experts), else on the second stream (a fork and a join cost ~5 us more than the launches' blocks)
     // (every expert type moe_gate_up handles; FNX_SH_FUSE=0 puts the non-Q4_K types back on the second stream)
     static const bool sh_all = env_int("FNX_SH_FUSE", 1) != 0;
-    const bool sh_in = (L.gu_e.type == T_Q4_K || (sh_all && (L.gu_e.type == T_Q5_K || L.gu_e.type == T_Q5_1 || L.gu_e.type == T_Q4_0 || L.gu_e.type == T_Q8_0 || L.gu_e.type == T_IQ4_NL || L.gu_e.type == T_IQ4_XS || L.gu_e.type == T_IQ3_S || L.gu_e.type == T_IQ3_XXS || L.gu_e.type == T_IQ2_S || L.gu_e.type == T_TQP5 || L.gu_e.type == T_TQP6 || L.gu_e.type == T_TQP7))) && L.sh_gu.s.q && L.sh_down.s.q && ffs % 32 == 0 && ffs <= SH_MAXF;
+    const bool sh_in = (L.gu_e.type == T_Q4_K || (sh_all && (L.gu_e.type == T_Q5_K || L.gu_e.type == T_Q5_1 || L.gu_e.type == T_Q4_0 || L.gu_e.type == T_Q8_0 || L.gu_e.type == T_IQ4_NL || L.gu_e.type == T_IQ4_XS || L.gu_e.type == T_IQ3_S || L.gu_e.type == T_IQ3_XXS || L.gu_e.type == T_IQ2_S || L.gu_e.type == T_TQ2_T || L.gu_e.type == T_TQP5 || L.gu_e.type == T_TQP6 || L.gu_e.type == T_TQP7))) && L.sh_gu.s.q && L.sh_down.s.q && ffs % 32 == 0 && ffs <= SH_MAXF;
     if (!sh_in) {
         ck(cudaEventRecord(b.fork, b.st), "fork");
         ck(cudaStreamWaitEvent(b.st2, b.fork, 0), "fork wait");
@@ -957,11 +1099,23 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
         q8s_gemv(L.sh_down.s, N, ffs, b.sh_hq, b.part + (size_t) P * N, N, T, b.st2);
         ck(cudaEventRecord(b.join, b.st2), "join");
     }
-    const int lyr = (int) (&L - w.L.data());
+    // the layer's index, -1 for a layer that is not this card's (the draft layer arrives from the Mtp's own array):
+    // the fold and cache checks below index the model's per-layer tables with it
+    const int lyr = (&L >= w.L.data() && &L < w.L.data() + w.L.size()) ? (int) (&L - w.L.data()) : -1;
     // experts in RAM: the router's last block plans this window's slots (the prefetch probe scores the picks against
     // the slots as they were, so with it the plan runs after, in moe_cache)
     const bool live = cache_live() && lyr >= 0 && lyr < NL;
     const bool plan_in_router = live && !b.probe_cnt;
+    // APR "Gyro": the folded gate|up input is rotated and quantized on the second stream while this card's router
+    // runs (its own events, so the shared-expert path's fork/join are untouched): nothing needs the rotated buffer
+    // before the gate|up launch, so the fold costs no wall time here
+    const bool fold = lyr >= 0 && lyr < NL && m_.had_gu(lyr) && (had_mode & 1);
+    if (fold) {
+        ck(cudaEventRecord(b.fold_fork, b.st), "fold fork");
+        ck(cudaStreamWaitEvent(b.st2, b.fold_fork, 0), "fold fork wait");
+        quantize_q8_1_rot(b.mixed, b.xq_rot, N, T, m_.had_block, b.signs_gu ? b.signs_gu : m_.had_signs_gu, b.st2);
+        ck(cudaEventRecord(b.fold_join, b.st2), "fold join");
+    }
     router_route(L.router, b.mixed, b.logits, T, b.topi, b.topw, b.jobs_gu, b.jobs_dn, b.njobs, b.st, plan_in_router ? &w.ec : nullptr,
                  lyr, b.cache_list, sh_in ? &L.sh_gu.s : nullptr, 2 * ffs, b.xq, b.sh_gu);
     if (const int l = lyr; l >= 0 && l < NL) {
@@ -979,9 +1133,22 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
         // the planned experts copied into their slots before the MoE kernels read the layer's tables
         if (live) moe_cache(l, L.gu_e_stride, L.down_e_stride, w.ec, b.cache_list, b.st, plan_in_router ? nullptr : b.jobs_gu, b.njobs);
     }
-    if (sh_in) moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st, &L.sh_down.s, ffs, b.sh_gu, b.part + (size_t) P * N);
-    else moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st);
-    moe_down(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part, b.st);
+    // APR "Gyro": a folded layer's routed experts read rotated activations (prism.hadamard): gate|up from a rotated
+    // q8_1 of the FFN input, and the down from a rotated q8_1 of h = silu(gate) * up. The router and the shared expert
+    // are not folded and keep the plain activation (b.xq).
+    void* gu_in = b.xq;
+    if (fold) {
+        ck(cudaStreamWaitEvent(b.st, b.fold_join, 0), "fold join wait");
+        gu_in = b.xq_rot;
+    }
+    if (sh_in) moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, gu_in, b.gu, b.st, &L.sh_down.s, ffs, b.sh_gu, b.part + (size_t) P * N);
+    else moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, gu_in, b.gu, b.st);
+    // the h rotation stays a separate small kernel: folding it into the down kernel measured 56 tok/s against 80
+    // (the 128-value blocks it has to rebuild cost more than the round trip it saves)
+    const bool fold_dn = lyr >= 0 && lyr < NL && m_.had_dn(lyr) && (had_mode & 2);
+    const float* dsigns = (b.signs_dn ? b.signs_dn : m_.had_signs_dn) + L.ff0;
+    if (fold_dn) moe_h_rot(b.gu, b.hq_rot, ffs, P, m_.had_block, dsigns, b.st);
+    moe_down(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part, b.st, fold_dn, fold_dn ? b.hq_rot : nullptr);
     if (!sh_in) ck(cudaStreamWaitEvent(b.st, b.join, 0), "join wait");
     RingMoe m;
     m.part = b.part;
@@ -1056,6 +1223,11 @@ void Engine::enqueue(int T, bool dumps) {
         ++call;
         dd("ffn_mixed", l, cb_[0]->mixed, N);
         dd("ffn_out", l, cb_[0]->bo_f, N);
+        if (std::getenv("FNX_DUMP_GU")) {   // diagnostics: the folded activation and the first T pairs' gate|up
+            const int ffs0 = m_.cards[0].ff1 - m_.cards[0].ff0;
+            if (cb_[0]->xrot) dd("xrot", l, cb_[0]->xrot, N);
+            dd("gu", l, cb_[0]->gu, 2 * ffs0);
+        }
         dd("R_pending", l, cb_[0]->R, D);
         dd("inj_ffn", l, cb_[0]->inj_f, HC);
     }

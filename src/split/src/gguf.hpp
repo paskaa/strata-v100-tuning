@@ -63,6 +63,10 @@ public:
     // a number key, integer or float, as GGUF writers differ on which
     double num(const std::string& key) const { return ints_.count(key) ? (double) i(key) : f(key); }
     std::vector<int64_t> ia(const std::string& key) const;
+    // string and float metadata arrays the loader keeps when a model needs them (prism.hadamard.*: the folded
+    // experts' tensor names and their +/-1 sign vectors)
+    const std::vector<std::string>* names(const std::string& key) const;
+    const std::vector<float>* floats_array(const std::string& key) const;
 #if FNX_27B
     const std::vector<std::string>& tokens() const;   // tokenizer.ggml.tokens (throws when missing)
 #endif
@@ -81,6 +85,8 @@ private:
     std::map<std::string, int64_t> ints_;
     std::map<std::string, double> floats_;
     std::map<std::string, std::vector<int64_t>> int_arrays_;
+    std::map<std::string, std::vector<std::string>> names_;
+    std::map<std::string, std::vector<float>> float_arrays_;
     std::map<std::string, std::string> strs_;
 #if FNX_27B
     std::map<std::string, std::vector<std::string>> str_arrays_;

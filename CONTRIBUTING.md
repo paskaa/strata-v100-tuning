@@ -66,6 +66,8 @@ an AI-generated summary of the diff is not a substitute for this explanation.
   private paths, and accidental files.
 - Prefer a small relevant regression check over tests that only restate the implementation. Documentation-only
   changes need link, example, and consistency checks; they do not require GPU builds.
+- A new or changed GPU kernel follows [src/kernels/KERNEL_CONTRACT.md](src/kernels/KERNEL_CONTRACT.md):
+  every gate ships with a planted control the gate must catch (a run where the control passes is a failed run).
 
 ## Show the validation you actually performed
 

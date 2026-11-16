@@ -23,6 +23,13 @@ namespace fnx {
 struct Refused : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
+// the draft layer's ring sum or logits met a NaN or inf: the main model's window is committed and the verified tokens
+// stand, only the speculative drafts are lost. The caller may drop them and keep the engine up (the error word clears,
+// and a later draft reads the main model's rows — overwriting the draft layer's NaN cells); a hardware failure (a
+// timed-out ring or barrier) stays a plain runtime_error and ends the engine. See sfnx.cpp's decode_step.
+struct DraftNaN : std::runtime_error {
+    explicit DraftNaN(const std::string& m) : std::runtime_error(m) {}
+};
 
 struct CardBuf;
 struct CardPool;
@@ -136,7 +143,19 @@ public:
     // single-sequence call (window, verify, commit, prefill, draft, the states, reset, pos, history) acts on the
     // current lane; use_lane() switches without copying
     int add_lane();
+    // the last lane's block, LaneDev states and K/V pages are returned to the pool (its histories/rings freed); only
+    // the LAST lane can be removed (lane indices are a contiguous prefix). Caller must leave it idle (no window).
+    // An arena-lent block is kept (lent for good) but the lane's states still free.
+    void remove_lane();
     int lane_block_pages() const;   // the pool pages add_lane() takes
+    // the pool's bookkeeping must hold at every lane change: every page below the pool's top owned exactly once (by
+    // free_pages_, a lane's conversation pages, or a lane's state block), each card's lane tables lining up with lanes_,
+    // and a lane's device page table agreeing with its host pages. A break is what a kernel turning into an illegal
+    // memory access starts from, so it is thrown on, named, wherever a lane or its pages change.
+    void audit_pages(const char* where) const;
+    // the highest pool page still held: a lane's conversation pages, and a state block the arena lent it ("lent for good":
+    // it stays out of the pool for the engine's life, so giving its pages back would refill expert slots over live states)
+    int arena_top_in_use() const;
     // every window graph captured now (windows of 1..MAXT rows, the draft layer's, batched windows over 1..lanes()),
     // the prompt path's buffers and every lane's rotary table:
     // their memory taken at start, not when a request first needs one. Every lane is left empty
@@ -169,6 +188,7 @@ public:
     std::vector<int> arena_lent() const;
     int lane_pos(int i) const { return i == cur_ ? pos_ : lanes_[(size_t) i].pos; }
     int lane_pages(int i) const { return (int) lanes_[(size_t) i].pages.size(); }   // its K/V pages (not its block)
+    void clear_ring_err();   // the per-card ring error words after a draft layer's NaN (they accumulate, so one marks every later window)
     // one window over several lanes (distinct, at most MAXT, one token each): the greedy next token per row, and each
     // lane keeps its row. The rows' logits stay for top_tokens(). The draft layer does not read these rows (its cells
     // for them stay unwritten). Needs the current lane committed
@@ -266,6 +286,7 @@ private:
         unsigned tag = 1;
         std::vector<int> history, pages;   // pages: logical -> physical
         int block0 = -1, block_n = 0;      // the pool pages holding its states (lanes after 0)
+        bool arena_block = false;          // its block was lent by the arena ("lent for good": remove_lane keeps it)
         std::vector<Image> images;         // set_images()
     };
     std::vector<LaneHost> lanes_;

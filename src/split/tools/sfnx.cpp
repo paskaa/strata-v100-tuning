@@ -35,10 +35,17 @@
 #include <optional>
 #include <random>
 #include <set>
+#include <signal.h>
+#include <cstring>
+#include <elf.h>
+#include <link.h>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <sys/resource.h>
 #include <thread>
+#include <unistd.h>
+#include <ucontext.h>
 #include <vector>
 
 #include "../src/batch.hpp"
@@ -50,6 +57,81 @@
 #include "sfnx_input.hpp"
 
 namespace {
+
+// 2026-11-16 SEGV 调查：懒槽位 RELEASE 路径崩溃时，core（30GB+，权重锁在 RAM）写不进磁盘、apport D 状态卡死机器、
+// gdb attach 也失败，而栈区（高地址 rsp）永远不在部分 core 里——现场只有 rip，看不到调用者。
+// 于是在进程最早处装 SIGSEGV/SIGBUS/SIGILL/SIGFPE 处理器，并 _exit 不 re-raise（同时 RLIMIT_CORE=0，永不产 30GB core
+// 卡死 ext4/apport；systemd Restart=always 十几秒内重启）。
+//
+// 关键：backtrace() 在信号处理器里取到的是处理器自己的栈（FaultDump::handle → libc __restore_rt → 野地址），
+// 信号帧无法穿越。因此手动走原始栈：ucontext_t 给出崩溃现场寄存器，而 `call rax` 已把返回地址（调用者下一条指令）
+// 压到 [rsp]——正是调用者。install() 先用 dl_iterate_phdr 记下二进制加载基址与大小，处理器里据此把栈上落在二进制
+// 范围的地址打印成 (+0x偏移)，离线 addr2line -e 二进制 -f -C 0x.. 解析到函数名。
+struct FaultDump {
+    static unsigned long base_, size_;
+    static int phdr_cb(struct dl_phdr_info* i, size_t, void*) {
+        if (i->dlpi_name && i->dlpi_name[0]) return 0;   // the main executable
+        base_ = i->dlpi_addr;
+        unsigned long hi = 0;
+        for (unsigned j = 0; j < i->dlpi_phnum; ++j)
+            if (i->dlpi_phdr[j].p_type == PT_LOAD) {
+                const unsigned long e = (unsigned long) i->dlpi_phdr[j].p_vaddr + i->dlpi_phdr[j].p_memsz;
+                if (e > hi) hi = e;
+            }
+        size_ = hi;
+        return 0;
+    }
+    static const char* signame(int sig) {
+        switch (sig) {
+            case SIGSEGV: return "SIGSEGV";
+            case SIGBUS: return "SIGBUS";
+            case SIGILL: return "SIGILL";
+            case SIGFPE: return "SIGFPE";
+            default: return "signal";
+        }
+    }
+    static void handle(int sig, siginfo_t* si, void* ucv) {
+        static std::atomic<bool> in{false};
+        if (in.exchange(true)) _exit(139);   // 处理器内再崩（如栈读越界）：直接退，已写入的行仍在日志里
+        ucontext_t* uc = (ucontext_t*) ucv;
+        const mcontext_t* mc = uc ? &uc->uc_mcontext : nullptr;
+        const unsigned long rip = mc ? mc->gregs[REG_RIP] : 0, rsp = mc ? mc->gregs[REG_RSP] : 0,
+                              rbp = mc ? mc->gregs[REG_RBP] : 0, rax = mc ? mc->gregs[REG_RAX] : 0,
+                              rbx = mc ? mc->gregs[REG_RBX] : 0, rdi = mc ? mc->gregs[REG_RDI] : 0,
+                              rsi = mc ? mc->gregs[REG_RSI] : 0;
+        char b[512];
+        snprintf(b, sizeof b, "sfnx: FATAL %s: fault at %p; base %p+0x%lx rip %p rsp %p rbp %p rax %p rbx %p rdi %p rsi %p\n",
+                 signame(sig), si ? si->si_addr : nullptr, (void*) base_, size_, (void*) rip, (void*) rsp,
+                 (void*) rbp, (void*) rax, (void*) rbx, (void*) rdi, (void*) rsi);
+        (void) write(2, b, strlen(b));
+        // 原始栈：[rsp] 是 `call` 的返回地址（调用者下一条指令）；后续帧按 +8 递增，凡落在二进制内的一并打印
+        for (int i = 0; i < 40; ++i) {
+            const unsigned long w = *(volatile unsigned long*) (rsp + (size_t) i * 8);
+            char l[160];
+            if (w >= base_ && w < base_ + size_)
+                snprintf(l, sizeof l, "sfnx:   stack[%2d] %p = exe+0x%lx\n", i, (void*) w, w - base_);
+            else
+                snprintf(l, sizeof l, "sfnx:   stack[%2d] %p\n", i, (void*) w);
+            (void) write(2, l, strlen(l));
+        }
+        _exit(139);
+    }
+    static void install() {
+        struct sigaction sa{};
+        sa.sa_sigaction = &handle;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = SA_NODEFER | SA_RESTART;   // NODEFER：处理器内再崩不再产 core
+        for (const int s : {SIGSEGV, SIGBUS, SIGILL, SIGFPE}) sigaction(s, &sa, nullptr);
+        const rlimit rl{0, 0};
+        setrlimit(RLIMIT_CORE, &rl);
+        dl_iterate_phdr(phdr_cb, nullptr);
+        std::fprintf(stderr, "sfnx: fault backtrace installed (exe base %p, %zu bytes); core dumps off\n",
+                      (void*) base_, (size_t) size_);
+    }
+};
+
+unsigned long FaultDump::base_ = 0;
+unsigned long FaultDump::size_ = 0;
 
 using sfnx::Input;
 using sfnx::MAX_SLOTS;
@@ -432,6 +514,8 @@ struct Server {
     std::vector<Slot> slots;
     long clock = 0;
     int reading = -1;   // the slot whose prompt is being read (its lane is never parked for room)
+    int admitting = -1;   // the slot whose prompt read is being admitted: its Session is referenced by the caller while the
+                         // make_room loop's decode_step() runs, so its lane must not be released mid-admission
     std::unique_ptr<fnx::BatchDecoder> dec;   // FNX_BATCH_DRAFTS: the batched windows carry drafts
 
     // slot i's request is ended by BSTOP <i>, or by a STOP that came while it was the latest request line (STOP acts on
@@ -488,8 +572,10 @@ struct Server {
         slots.resize((size_t) a.batch);
         slots[0].lane = 0;
         slots[0].sess = std::make_unique<fnx::Session>(e, a.K, a.lookup, EOS, 248045, cache, 0);
-        // every lane and every window graph now: what they take, taken before the first request
-        for (int i = 1; i < a.batch; ++i) lane_for(i);
+        // 真懒建（2026-11-15）：启动只建 slot0（batch1 级单流快），slot1+ 在并发时 lane_for() 才 add_lane。
+        // 预建全部槽会把 K/V 池分薄、单流被 batch 拖累（实测 batch4 启动建 4 槽：单流 pred 120 vs 懒建 156）。
+        // BatchDecoder 对动态 lane 数已适配（batch2 懒建并发 2 时 add_lane 验证）。
+        // 旧：for (int i = 1; i < a.batch; ++i) lane_for(i);   // every lane and every window graph now
         if (a.batch > 1 && fnx::batch_drafts() != fnx::BatchDrafts::off)
             dec = std::make_unique<fnx::BatchDecoder>(e, a.K, a.lookup, EOS, fnx::batch_drafts());
         e.warm_graphs();
@@ -501,6 +587,12 @@ struct Server {
         Slot& sl = slots[(size_t) slot];
         if (sl.lane < 0) {
             sl.lane = e.add_lane();
+            try {
+                e.audit_pages("after a rebuilt lane");
+            } catch (const std::exception& bad) {   // a break found here has already cost the pool its invariant
+                std::fprintf(stderr, "sfnx: A LANE CHANGE BROKE THE POOL: %s\n", bad.what());
+                std::abort();
+            }
             sl.sess = std::make_unique<fnx::Session>(e, a.K, a.lookup, EOS, 248045, cache, sl.lane);
         }
         return *sl.sess;
@@ -601,6 +693,52 @@ struct Server {
         }
     }
 
+    // lazy slot: when no slot is decoding and the last lane is idle, give its block, states and pages back to the
+    // pool (the lane indices are a contiguous prefix, so only the last can go). Slot 0 / lane 0 is the base and
+    // stays; a slot may have taken another's lane (lanes move between slots on BYIELD), so only a slot past 0 that
+    // currently HOLDS the last lane is released — a lane the base slot holds is never dropped (remove_lane would
+    // take it from under the base). The next BGEN on that slot add_lane()s it again. A slot still decoding or
+    // paused keeps its lane (no release mid-request).
+    //
+    // 2026-11-16 SEGV 根因：slot i 的 BGEN 准入持有 Session&（lane_for 返回的引用），而其 make_room 循环里的
+    // decode_step() 可能让其它槽全部结束 → finish_slot → 这里的 s.sess.reset() 销毁了那个被引用的 Session，
+    // 循环结束后 s.read() 就在已释放的 Session 上跑（core 现场：rip=rax 野指针 `call rax`、rbp=0xff、
+    // Session::read 内 std::function 的 _M_destroyer 是垃圾）。修法：admitting 槽不参与释放。
+    // remove_lane 的 h.block_n 字段读 UB 也已修（那是红鲱鱼，不产生此崩溃）。
+    void maybe_release_idle_lane() {
+        // RELEASE is live, with the two breaks in it fixed (2026-11-16):
+        //   1. SIGSEGV, a `call rax` into a garbage _M_manager destroying the std::function the caller held -- the Session the
+        //      admission was bound to, freed under it by this very call. Guarded by `admitting` below.
+        //   2. "verify_rows sync: an illegal memory access" -- Engine::remove_lane handed back only the dropped lane's state
+        //      block, not its conversation's K/V pages, so every release drained the pool of its own pages until it had to lend
+        //      the expert arena's slots (the log's "K/V pool 83 -> 147"), and the lending/giving back ran over pages a live lane
+        //      still addressed. With the pages returned, a 30-round dual-concurrency run never leaves the pool's own 83 pages.
+        if (e.lanes() <= 1) return;
+        (void) admitting;   // read in the loop below
+        for (const Slot& o : slots)
+            if (o.decoding || o.paused) return;   // a request is still running: no release
+        for (int i = 1; i < (int) slots.size(); ++i) {   // slot 0 / lane 0 is the base: never dropped
+            Slot& s = slots[(size_t) i];
+            if (i == admitting) continue;   // its Session is referenced by the admission in flight (see BGEN)
+            if (s.lane != e.lanes() - 1 || !s.free()) continue;
+            try {
+                e.remove_lane();
+                try {
+                    e.audit_pages("after a released lane");
+                } catch (const std::exception& bad) {   // the audit's break is not something the loop below may absorb
+                    std::fprintf(stderr, "sfnx: LANE RELEASE BROKE THE POOL: %s\n", bad.what());
+                    std::abort();
+                }
+                s.lane = -1;
+                s.sess.reset();   // the old session held the lane: drop it, or a later use_lane fails
+                std::fprintf(stderr, "sfnx: lazy slot: released slot %d's lane (now %d)\n", i, e.lanes());
+                return;
+            } catch (const std::exception& ex) {
+                std::fprintf(stderr, "sfnx: %s\n", ex.what());
+            }
+        }
+    }
+
     void finish_slot(int i, fnx::Finish f) {
         Slot& sl = slots[(size_t) i];
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sl.t0).count();
@@ -617,6 +755,7 @@ struct Server {
         std::fprintf(stderr, "sfnx: slot %d done: %d tokens in %.0f ms (%s), %d slots decoding%s\n", i, sl.produced, ms, fnx::finish_name(f), busy,
                      dec ? (", drafts " + std::to_string(sl.bl.accepted) + " of " + std::to_string(sl.bl.offered)).c_str() : "");
         save_routes();
+        maybe_release_idle_lane();
     }
 
     // one window for every decoding slot: a row each
@@ -712,10 +851,30 @@ struct Server {
                 const double gap = std::chrono::duration<double, std::milli>(tw0 - t_prev_end).count();
                 if (gap < 400.0) acc_out += gap;
             }
-            const auto got = dec->window(ls, limit, [&](int r, int tok) {
-                say("BT " + std::to_string(rows[(size_t) r]) + " " + std::to_string(tok));
-                ++slots[(size_t) rows[(size_t) r]].produced;
-            });
+            std::vector<int> last_tok(rows.size(), -1);   // the last token each slot's window emitted, for the finish checks below
+            std::vector<fnx::BatchDecoder::Emitted> got;
+            try {
+                got = dec->window(ls, limit, [&](int r, int tok) {
+                    say("BT " + std::to_string(rows[(size_t) r]) + " " + std::to_string(tok));
+                    last_tok[(size_t) r] = tok;
+                    ++slots[(size_t) rows[(size_t) r]].produced;
+                });
+            } catch (const fnx::DraftNaN& ex) {
+                // the draft layer's ring sum or logits met a NaN: the main model's window is committed and its verified
+                // tokens were emitted, only this window's speculative drafts are lost. The error word is cleared (it
+                // accumulates: one NaN would mark every later window), and the slots whose limit or EOS the emitted
+                // tokens reached finish; the rest decode on, their next drafts looked up fresh (a later draft reads the
+                // main model's rows and so overwrites the draft layer's NaN cells). The engine stays up.
+                std::fprintf(stderr, "sfnx: %s: this window's drafts dropped, the slots decode on\n", ex.what());
+                e.clear_ring_err();
+                for (size_t r = 0; r < rows.size(); ++r) {
+                    const int i = rows[(size_t) r];
+                    if (last_tok[(size_t) r] >= 0 && is_eos(last_tok[(size_t) r])) finish_slot(i, fnx::Finish::stop);
+                    else if (slots[(size_t) i].produced >= slots[(size_t) i].max_new)
+                        finish_slot(i, slot_stopped(i) ? fnx::Finish::cancel : fnx::Finish::length);
+                }
+                return;
+            }
             if (wstats) {
                 t_prev_end = std::chrono::steady_clock::now();
                 acc_win += std::chrono::duration<double, std::milli>(t_prev_end - tw0).count();
@@ -898,10 +1057,12 @@ struct Server {
         const fnx::Finish f = s.generate(r.max_new, r.s, [&](int t) { say("T " + std::to_string(t)); }, &in.stop_now, st);
         done_line(st, f);
         std::fprintf(stderr, "sfnx: slot %d: prompt %d tokens = %d reused + %d read in %.0f ms, %d generated in %.0f ms (%.1f tok/s), "
-                             "drafts %ld of %ld, %d rounds (%d with lookup drafts, %.2f ms a round)\n",
+                             "drafts %ld of %ld, %d rounds (%d with lookup drafts, %.2f ms a round; verify %.1f (gpu %.1f) + draft %.1f (gpu %.1f) "
+                             "+ launch %.1f + commit %.1f, host %.1f ms)\n",
                      slot, st.prompt_tokens, st.reused, st.prompt_tokens - st.reused, st.prompt_ms, st.generated, st.decode_ms,
                      st.generated * 1000.0 / std::max(1.0, st.decode_ms), st.drafts_accepted, st.drafts_offered, st.rounds, st.lookup_rounds,
-                     st.decode_ms / std::max(1, st.rounds));
+                     st.decode_ms / std::max(1, st.rounds), st.verify_ms, st.verify_gpu_ms, st.draft_ms, st.draft_gpu_ms, st.launch_ms,
+                     st.commit_ms, st.decode_ms - st.verify_ms - st.draft_ms - st.launch_ms - st.commit_ms);
         slots[(size_t) slot].idle_since = std::chrono::steady_clock::now();
         save_routes();
     }
@@ -924,6 +1085,13 @@ struct Server {
         }
         fnx::Session& s = lane_for(i);
         Slot& sl = slots[(size_t) i];
+        // this slot's admission holds the Session bound in `s` above, and the make_room loop below calls decode_step(),
+        // which can finish every other slot and reach maybe_release_idle_lane() -> s.sess.reset(): the Session that `s`
+        // names is destroyed while the reference lives on, and the s.read() after the loop runs on freed memory (the
+        // 2026-11-16 SEGV: `call rax` into a garbage _M_manager during Session::read's std::function destruction).
+        // `reading` cannot mark it: the slot is free until its read starts, and reading >= 0 also stops resume_paused()
+        // from running, which would leave the loop unable to free pages forever. admitting does not.
+        admitting = i;
         sl.used = ++clock;
         sl.seq = r.seq;
         // the prompt's pages and the first ADMIT_REPLY tokens of its reply (the lane's own count: it may restart), and
@@ -936,11 +1104,13 @@ struct Server {
                              e.lane_pages(sl.lane);
             if (make_room(need, i)) break;
             if (!any_decoding()) {
+                admitting = -1;   // admission gave up: undo the mark set before the loop
                 say("ERR BGEN: the K/V pool is full: the prompt needs " + std::to_string(need) + " more pages, " +
                     std::to_string(e.free_pages()) + " are free");
                 return;
             }
             if (in.yielded(i, r.seq) || in.bstopped(i, r.seq) || in.stop_now) {
+                admitting = -1;
                 if (in.yielded(i, r.seq)) say("YIELDED " + std::to_string(i) + " 0");
                 fnx::GenStats st;   // nothing read: prompt_tokens 0
                 done_line(st, fnx::Finish::cancel);
@@ -955,8 +1125,10 @@ struct Server {
             e.set_pass_rows(any_decoding() ? 8192 : 0);
             s.read(r.ids, st, progress(i, r.seq), r.hints);
             reading = -1;
+            admitting = -1;   // `s` is unreferenced now: its slot may be released again
         } catch (const Interrupted& it) {
             reading = -1;
+            admitting = -1;
             if (in.yielded(i, r.seq)) say("YIELDED " + std::to_string(i) + " " + std::to_string(it.read));
             st.prompt_tokens = it.read;
             done_line(st, fnx::Finish::cancel);
@@ -964,6 +1136,7 @@ struct Server {
             return;
         } catch (const fnx::Refused& ex) {
             reading = -1;
+            admitting = -1;
             read_refused(i, ex, "BGEN");
             return;
         }
@@ -1145,6 +1318,7 @@ void load_dflash2(fnx::df2::Bridge& br, const fnx::Model& m, const Args& a) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    FaultDump::install();   // 2026-11-16: SEGV/SIGBUS 崩时把调用栈打到引擎日志（core dumps off，避免 30GB core 卡死）
     Args a;
     try {
         a = parse_args(argc, argv);
@@ -1172,6 +1346,22 @@ int main(int argc, char** argv) {
         e.emplace(*m, a.max_ctx, a.batch);
         if (mtp) e->mtp_attach(*mtp);
         else e->df2_attach(*df2);
+        // diagnostics: FNX_LAYER_DUMP_DIR=DIR writes every window's per-layer buffers (src/engine.cu's dump_dev names) as
+        // DIR/<name>.<layer>.<seq>.<rows>.bin, float32. With a dump set the engine runs eagerly (no window graphs).
+        if (const char* dump_dir = std::getenv("FNX_LAYER_DUMP_DIR")) {
+            const std::string dir = dump_dir;
+            e->dump = [dir](const std::string& name, int layer, int T, int n, const std::vector<float>& v) {
+                static std::atomic<int> seq{0};
+                const int s = seq.fetch_add(1);
+                char path[1024];
+                std::snprintf(path, sizeof path, "%s/%s.%d.%d.%d.bin", dir.c_str(), name.c_str(), layer, s, T);
+                std::FILE* f = std::fopen(path, "wb");
+                if (!f) { std::fprintf(stderr, "sfnx: FNX_LAYER_DUMP_DIR: cannot write %s\n", path); return; }
+                std::fwrite(v.data(), 4, v.size(), f);
+                std::fclose(f);
+            };
+            std::fprintf(stderr, "sfnx: per-layer dumps to %s (eager windows)\n", dir.c_str());
+        }
         // the control vector, before any window graph is captured: which layers the vector covers decides where a
         // steered layer's pending FFN write is made (src/engine.cu, src/prefill.cu), and the graphs bake that in
         if (!a.cvec_files.empty()) {

@@ -185,11 +185,20 @@ void Gguf::load_shard(const std::string& path, bool meta) {
                     str_arrays_[key] = std::move(v);
                 } else
 #endif
+                if (meta && key.rfind("prism.hadamard.", 0) == 0) {   // the folded experts' tensor names
+                    std::vector<std::string> v(n);
+                    for (uint64_t k = 0; k < n; ++k) v[k] = c.str();
+                    names_[key] = std::move(v);
+                } else
                 for (uint64_t k = 0; k < n; ++k) c.str();
             } else {
                 const int sz = scalar_size(et);
                 if (sz < 0) throw std::runtime_error("gguf: nested array in " + key);
-                if (meta && et != 6 && et != 12) {
+                if (meta && (et == 6 || et == 12) && key.rfind("prism.hadamard.", 0) == 0) {   // the +/-1 sign vectors
+                    std::vector<float> v(n);
+                    for (uint64_t k = 0; k < n; ++k) v[k] = et == 6 ? c.get<float>() : (float) c.get<double>();
+                    float_arrays_[key] = std::move(v);
+                } else if (meta && et != 6 && et != 12) {
                     std::vector<int64_t> v(n);
                     for (uint64_t k = 0; k < n; ++k) v[k] = read_int(c, et);
                     int_arrays_[key] = std::move(v);
@@ -285,6 +294,16 @@ const std::vector<std::string>& Gguf::tokens() const {
     return it->second;
 }
 #endif
+
+const std::vector<std::string>* Gguf::names(const std::string& key) const {
+    const auto it = names_.find(key);
+    return it == names_.end() ? nullptr : &it->second;
+}
+
+const std::vector<float>* Gguf::floats_array(const std::string& key) const {
+    const auto it = float_arrays_.find(key);
+    return it == float_arrays_.end() ? nullptr : &it->second;
+}
 
 std::vector<int64_t> Gguf::ia(const std::string& key) const {
     auto it = int_arrays_.find(key);

@@ -30,6 +30,7 @@
 #define __shfl_sync(...) (::strata::hip_compat::shfl_sync(__VA_ARGS__))
 #undef cudaFuncSetAttribute
 #endif
+#include "tq_dot.cuh"   // the trellis traits + int8 codebook, at global scope after ggml's traits (moe_mma_tq.cuh needs them)
 
 namespace fnx {
 
@@ -44,6 +45,12 @@ __device__ __forceinline__ float silu_(float x) { return x / (1.0f + __expf(-x))
 #include "moe_w.cuh"
 #include "moe_mma.cuh"
 #include "moe_mma_iq.cuh"
+#include "moe_mma_tq.cuh"   // the trellis (Gyro) weight tiles: dequantized to f16 on their way into the shared tile
+// the tile struct the prompt path's kernels instantiate, per expert type
+template <> struct MmTile<144> : MmTileTq<(ggml_type)144> {};
+template <> struct MmTile<147> : MmTileTq<(ggml_type)147> {};
+template <> struct MmTile<148> : MmTileTq<(ggml_type)148> {};
+template <> struct MmTile<149> : MmTileTq<(ggml_type)149> {};
 
 template <int TYPE>
 void mma_launch(const MoeW& w, const BigJob* jobs, const int* njobs, int njobs_cap, const __half* x, float* out, cudaStream_t s) {
@@ -68,6 +75,10 @@ void moe_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int n
         case T_IQ3_S: mma_launch<GGML_TYPE_IQ3_S>(w, jobs, njobs, njobs_cap, x, out, s); break;
         case T_IQ3_XXS: mma_launch<GGML_TYPE_IQ3_XXS>(w, jobs, njobs, njobs_cap, x, out, s); break;
         case T_IQ2_S: mma_launch<GGML_TYPE_IQ2_S>(w, jobs, njobs, njobs_cap, x, out, s); break;
+        case T_TQ2_T: mma_launch<(ggml_type)144>(w, jobs, njobs, njobs_cap, x, out, s); break;
+        case T_TQP5: mma_launch<(ggml_type)147>(w, jobs, njobs, njobs_cap, x, out, s); break;
+        case T_TQP6: mma_launch<(ggml_type)148>(w, jobs, njobs, njobs_cap, x, out, s); break;
+        case T_TQP7: mma_launch<(ggml_type)149>(w, jobs, njobs, njobs_cap, x, out, s); break;
         default: throw std::runtime_error("moe_mma: expert type " + std::to_string(A.type) + " not handled");
     }
     ck_launch("moe_mma");

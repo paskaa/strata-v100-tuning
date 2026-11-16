@@ -643,7 +643,16 @@ struct Up {
     }
     // per expert: every row, input blocks [b0, b1) (down), expert-major
     DW expert_cols(const Tensor& t, int b0, int b1, size_t& stride, const char** host_of = nullptr) {
-        const TypeInfo ti = block32(t);
+        // callers count blocks in 32 values; wider blocks (Gyro-L pair trellis: 128) take whole blocks only
+        TypeInfo ti = type_info(t.type);
+        if (ti.block != 32) {
+            if (b0 < 0 || b1 <= b0 || (b0 * 32) % ti.block || (b1 * 32) % ti.block)
+                throw std::runtime_error(t.name + ": column slice [" + std::to_string(b0 * 32) + ", " +
+                                         std::to_string(b1 * 32) + ") is not a whole number of " +
+                                         std::to_string(ti.block) + "-value blocks");
+            b0 = b0 * 32 / ti.block;
+            b1 = b1 * 32 / ti.block;
+        }
         DW w;
         w.type = t.type;
         w.n_in = (b1 - b0) * ti.block;
@@ -664,6 +673,17 @@ struct Up {
         return w;
     }
 };
+
+// this card's FF slice of layer l: 128-value blocks, alternating which card gets the odd block (see load_card). One
+// card on three or more: the plain 32-granular rule (card_split.hpp's ff_lo/ff_hi)
+int ff_slice(const CardW& c, int l, bool lo, bool folded = false) {
+    // the alternating rule exists for the pair-trellis formats, whose blocks are 128 values wide (640 = 5 of them cannot
+    // halve); every other format keeps card_split.hpp's 32-value rule, whose slices the expert pools were sized for
+    if (!folded || NCARD != 2) return lo ? c.ff0 : c.ff1;
+    const int blocks = FF / 128, n0 = (l & 1) == 0 ? (blocks + 1) / 2 : blocks / 2;   // even: card 0 heavier
+    if (c.dev == 0) return lo ? 0 : n0 * 128;
+    return lo ? n0 * 128 : FF;
+}
 
 std::vector<int> range(int a, int b) {
     std::vector<int> v;
@@ -861,10 +881,18 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             w.idx_qn = up.f32(L(l, "indexer.q_norm.weight"), QSA_KEY);
             w.idx_kn = up.f32(L(l, "indexer.k_norm.weight"), QSA_KEY);
         }
-        w.gu_e = up.expert_rows2(L(l, "ffn_gate_exps.weight"), L(l, "ffn_up_exps.weight"), c.ff0, c.ff1, w.gu_e_stride, hg);
-        w.down_e = up.expert_cols(L(l, "ffn_down_exps.weight"), c.ff0 / 32, c.ff1 / 32, w.down_e_stride, hd);
-        w.sh_gu = up.dense(up.rows2(L(l, "ffn_gate_shexp.weight"), range(c.ff0, c.ff1), L(l, "ffn_up_shexp.weight"), range(c.ff0, c.ff1)));
-        w.sh_down = up.dense(up.cols(L(l, "ffn_down_shexp.weight"), range(c.ff0 / 32, c.ff1 / 32)));
+        // this layer's FF slice. The down experts' columns come in 128-value blocks and 640 is 5 of them, so two
+        // cards cannot split the width evenly: alternate instead - even layers give card 0 three blocks and card 1
+        // two, odd layers the other way round - so both cards carry the same number of blocks over the model (the
+        // gate|up rows follow the down columns: they must agree or the layer's FFN is wrong)
+        const bool folded = type_info(L(l, "ffn_down_exps.weight").type).block == 128;
+        const int lff0 = ff_slice(c, l, true, folded), lff1 = ff_slice(c, l, false, folded);
+        w.ff0 = lff0;
+        w.ff1 = lff1;
+        w.gu_e = up.expert_rows2(L(l, "ffn_gate_exps.weight"), L(l, "ffn_up_exps.weight"), lff0, lff1, w.gu_e_stride, hg);
+        w.down_e = up.expert_cols(L(l, "ffn_down_exps.weight"), lff0 / 32, lff1 / 32, w.down_e_stride, hd);
+        w.sh_gu = up.dense(up.rows2(L(l, "ffn_gate_shexp.weight"), range(lff0, lff1), L(l, "ffn_up_shexp.weight"), range(lff0, lff1)));
+        w.sh_down = up.dense(up.cols(L(l, "ffn_down_shexp.weight"), range(lff0 / 32, lff1 / 32)));
         if (!w.sh_gu.s.q || !w.sh_down.s.q) throw std::runtime_error("fnx: the shared expert is not Q8_0");
         if (l == PLE_LAYER) {
             const Tensor& pk = L(l, "ple_key.weight");
@@ -1120,6 +1148,9 @@ void load_mtp_card(const Model& m, const MtpFiles& f, const CardW& c, const std:
     w.idx_qk = up.dense(up.rows(iqk, range(0, (QSA_HEADS + 1) * QSA_KEY)));
     w.idx_qn = up.f32(f["self_attn.indexer.q_layernorm.weight"], QSA_KEY);
     w.idx_kn = up.f32(f["self_attn.indexer.k_layernorm.weight"], QSA_KEY);
+    // the draft layer keeps this card's plain slice (one layer, so alternating would not balance anything)
+    w.ff0 = c.ff0;
+    w.ff1 = c.ff1;
     w.gu_e = up.expert_rows2(f.gate, f.up, c.ff0, c.ff1, w.gu_e_stride);
     w.down_e = up.expert_cols(f.down, c.ff0 / 32, c.ff1 / 32, w.down_e_stride);
     w.sh_gu = up.dense(up.rows2(f["mlp.shared_expert.gate_proj.weight"], range(c.ff0, c.ff1), f["mlp.shared_expert.up_proj.weight"],
@@ -1242,7 +1273,7 @@ Mtp::~Mtp() { free_mtp_cards(cards); }
 // server then starts the normal layer split. Q2_0 is not listed: the Gguf has already repacked it to Q4_0.
 static void check_supported(const Gguf& g) {
     const uint32_t ok[] = {T_Q4_K, T_Q5_K, T_Q5_1, T_Q5_0, T_Q8_0, T_Q4_0, T_IQ4_NL, T_IQ4_XS, T_IQ3_S, T_IQ3_XXS, T_IQ2_S,
-                           T_TQP5, T_TQP6, T_TQP7};
+                           T_TQ2_T, T_TQP5, T_TQP6, T_TQP7};   // T_TQ2_T: Gyro-S/M's 144 (tq_dot.cuh's tq2t lane walk)
     for (const auto& kv : g.tensors()) {
         const std::string& n = kv.first;
         if (n.find("_exps.weight") == std::string::npos || n.find("shexp") != std::string::npos) continue;
@@ -1333,6 +1364,62 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
                      (tok_embd->nbytes + ple_table->nbytes) / 1e9, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     }
     for (int64_t v : g.ia(p + "ple.layer_multipliers")) ple_mult.push_back((uint64_t) v);
+    if (g.has_key("prism.hadamard.block_size")) {
+        // APR "Gyro": the routed experts are stored in a block-Hadamard-rotated basis and every activation entering a
+        // folded weight must be rotated first, or the model answers garbage in a consistent-looking way. Read which
+        // tensors are folded; a file that names one the engine does not fold is refused rather than run unrotated.
+        had_block = (int) g.i("prism.hadamard.block_size");
+        const std::vector<int64_t> widths = g.ia("prism.hadamard.sign_widths");
+        // the signs are written as an int array (elem type 5) by the encoder; a float one is taken when a file has it
+        const std::vector<float>* svf = g.floats_array("prism.hadamard.sign_values");
+        std::vector<float> svi;
+        if (!svf) {
+            for (const int64_t v : g.ia("prism.hadamard.sign_values")) svi.push_back((float) v);
+            svf = &svi;
+        }
+        const std::vector<std::string>* wn = g.names("prism.hadamard.weight_names");
+        if (!wn) throw std::runtime_error("fnx: prism.hadamard.weight_names is missing (the folded experts' tensor names)");
+        if (had_block < 2 || (had_block & (had_block - 1)) || N % had_block || FF % had_block)
+            throw std::runtime_error("fnx: prism.hadamard.block_size " + std::to_string(had_block) + " does not divide the widths");
+        had_roles.assign(NL, 0);
+        int unknown = 0;
+        for (const std::string& n : *wn) {
+            const size_t d1 = n.rfind("blk.", 0) == 0 ? 4 : std::string::npos;   // "blk.<l>.<role>"
+            if (d1 == std::string::npos) { ++unknown; continue; }
+            const size_t dot = n.find('.', d1);
+            if (dot == std::string::npos) { ++unknown; continue; }
+            const long l = std::strtol(n.c_str() + d1, nullptr, 10);
+            if (l < 0 || l >= NL) { ++unknown; continue; }
+            const std::string role = n.substr(dot + 1);
+            if (role == "ffn_gate_exps.weight" || role == "ffn_up_exps.weight") had_roles[(size_t) l] |= 1u;
+            else if (role == "ffn_down_exps.weight") had_roles[(size_t) l] |= 2u;
+            else ++unknown;
+        }
+        if (unknown) throw std::runtime_error("fnx: prism.hadamard.weight_names names " + std::to_string(unknown) +
+                                              " tensors this engine does not know how to rotate");
+        // the sign tables come concatenated per width, in sign_widths' order
+        size_t off = 0;
+        std::vector<float> sgu, sdn;
+        for (const int64_t wd : widths) {
+            if (off + (size_t) wd > svf->size()) throw std::runtime_error("fnx: prism.hadamard.sign_values is shorter than its widths");
+            if (wd == N) sgu.assign(svf->begin() + off, svf->begin() + off + wd);
+            else if (wd == FF) sdn.assign(svf->begin() + off, svf->begin() + off + wd);
+            off += (size_t) wd;
+        }
+        if (sgu.size() != (size_t) N || sdn.size() != (size_t) FF)
+            throw std::runtime_error("fnx: prism.hadamard.sign_widths has no sign vector for the " + std::to_string(N) +
+                                     " (gate|up) and " + std::to_string(FF) + " (down) input widths");
+        ck(cudaMallocManaged((void**) &had_signs_gu, sizeof(float) * N), "hadamard signs (gate|up)");
+        ck(cudaMallocManaged((void**) &had_signs_dn, sizeof(float) * FF), "hadamard signs (down)");
+        had_gu_host = sgu;
+        had_dn_host = sdn;
+        std::memcpy(had_signs_gu, sgu.data(), sizeof(float) * N);
+        std::memcpy(had_signs_dn, sdn.data(), sizeof(float) * FF);
+        int folded = 0;
+        for (const uint8_t r : had_roles) folded += r ? 1 : 0;
+        std::fprintf(stderr, "fnx: prism.hadamard: expert weights folded in %d of %d layers (block %d), activations rotated\n",
+                     folded, (int) NL, had_block);
+    }
     for (int64_t v : g.ia(p + "ple.head_offsets")) ple_off.push_back((uint64_t) v);
     for (int64_t v : g.ia(p + "ple.head_vocab_sizes")) ple_vocab.push_back((uint64_t) v);
     // the gather reads ple_mult[0..PLE_ORDERS) and a head h at mixed % ple_vocab[h] + ple_off[h]: the arrays must be that
@@ -1373,6 +1460,27 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         kparts[c][1] = khead_count(NCARD, c);
         ffparts[c][0] = ff_lo(NCARD, c);
         ffparts[c][1] = ff_hi(NCARD, c);
+    }
+    {   // wide-block down experts (Gyro-L pair trellis: 128 values a block) cannot split a block between
+        // cards: re-slice the width in whole 128s, first cards one block wider (ff_lo/ff_hi's rule at 32)
+        bool wide = false;
+        for (const auto& kv : g.tensors()) {
+            const std::string& n = kv.first;
+            if (n.find("down") != std::string::npos && n.find("_exps.weight") != std::string::npos &&
+                n.find("shexp") == std::string::npos && type_info(kv.second.type).block == 128) {
+                wide = true;
+                break;
+            }
+        }
+        if (wide) {
+            if (FF % 128) throw std::runtime_error("fnx: FF width is not a whole number of 128-value blocks");
+            const int units = FF / 128, per = units / NCARD, rem = units % NCARD;
+            for (int c = 0; c < NCARD; ++c) {
+                const int u0 = c * per + (c < rem ? c : rem), w = per + (c < rem ? 1 : 0);
+                ffparts[c][0] = u0 * 128;
+                ffparts[c][1] = (u0 + w) * 128;
+            }
+        }
     }
     for (int v = 0; v < NVH; ++v) vparts[(size_t) vhead_card(NCARD, v)].push_back(v);
     for (int c = 0; c < NCARD; ++c) {
@@ -1631,7 +1739,7 @@ void card_ptrs(CardW& c, F f) {
     for (const char*& p : c.ec_host_dn) f(p);
 }
 #if !FNX_27B
-static_assert(sizeof(LayerW) == 952, "LayerW changed: put its new addresses in card_ptrs, then update this size");
+static_assert(sizeof(LayerW) == 960, "LayerW changed: put its new addresses in card_ptrs, then update this size");
 #endif
 }  // namespace
 

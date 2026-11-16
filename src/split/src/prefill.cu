@@ -330,6 +330,11 @@ struct Engine::Pf {
     float *R, *xf, *rs, *lo32, *up32, *mixed, *bo_a, *bo_f, *inj_a, *inj_f;
     __half* lo16;
     void* xq;                         // mixed as q8_1 (with a twin), for the experts through the decode kernels
+    __half* xh_rot = nullptr;         // APR "Gyro": the f16 activations rotated for a folded layer's tensor-core path
+    __half* h16_rot = nullptr;        // and the down side's f16 h, rotated
+    float* mixed_rot = nullptr;       // APR "Gyro": the FFN input rotated for a folded layer, and its q8_1
+    void* xq_rot = nullptr;
+    void* hq_rot = nullptr;           // and the folded layer's down input: h rotated and quantized, a row a pair
     uint16_t* h16;                    // the experts' swiglu rows as f16, for the tensor-core down product
     bool moe_q8 = false;              // FNX_PF_MOE_Q8=1: the experts through the decode kernels' q8_1 arithmetic
     float *logits, *topw, *gu, *part, *shg;
@@ -874,7 +879,7 @@ void Engine::prefill_alloc() {
         ckb(cublasSetStream(p->blas, b.st), "stream");
         ckb(cublasSetMathMode(p->blas, CUBLAS_TENSOR_OP_MATH), "math mode");
         p->f16acc = env_flag("FNX_PF_F16ACC");
-        const int ffs = w.ff1 - w.ff0, rs_qkvz = w.conv_ch() + w.nv() * HS;
+        const int ffs = FF_CARD_MAX, rs_qkvz = w.conv_ch() + w.nv() * HS;   // the widest layer's slice
         // the borrowed block (the recurrent snapshots): the phase region, then whole-chunk scratch; the rest on its own
         Arena big{(char*) b.snap_block, b.snap_block_bytes};
         // one region for the buffers of each phase of a layer: they never live at once (the FFN half's are read last
@@ -885,6 +890,14 @@ void Engine::prefill_alloc() {
             p->shg = a.take<float>((size_t) pf_c_ * 2 * ffs);
             p->shh = a.take<__half>((size_t) pf_c_ * ffs);
             p->h16 = a.take<uint16_t>((size_t) pf_c_ * TOPK * ffs);
+            if (m_.had_block) {   // folded experts: the rotated input (f16 for the tensor cores, q8_1 for the decode
+                                  // kernels), and the rotated h of the down side in both forms
+                p->xh_rot = a.take<__half>((size_t) pf_c_ * N);
+                p->h16_rot = a.take<__half>((size_t) pf_c_ * TOPK * ffs);
+                p->mixed_rot = a.take<float>((size_t) pf_c_ * N);
+                p->xq_rot = palloc<uint8_t>((size_t) pf_c_ * q8_1_bytes(N));
+                p->hq_rot = palloc<uint8_t>((size_t) pf_c_ * TOPK * 12 * 36);   // a pair row is DN_MAXB q8_1 blocks at most
+            }
         };
         auto attn_set = [&](Arena& a) {
             p->qg = a.take<float>((size_t) pf_c_ * NQH * 2 * HD);
@@ -1741,7 +1754,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             each([&](int, CardBuf& b, const CardW& w, Pf& p) {
                 const LayerW& L = w.L[l];
                 cudaStream_t s = b.st;
-                const int P = C * TOPK, ffs = w.ff1 - w.ff0;
+                const int P = C * TOPK, ffs = L.ff1 - L.ff0;
                 DW gu_e = L.gu_e, down_e = L.down_e;
                 if (staging) {
                     gu_e.ep = p.ep_gu + (size_t) l * NEXP, down_e.ep = p.ep_dn + (size_t) l * NEXP;
@@ -1749,7 +1762,12 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 }
                 if (sf) swap_join(b, p, j);
                 else pf_hc_read(p, p.R, p.bo_a, p.inj_a, L.hc_norm[1], L.hc_down[1], L.hc_up[1], L.hc_inj[1], eps, p.mixed, p.inj_f, C, s);
+                const bool fold = m_.had_gu(l);
+                const bool fold_dn = m_.had_dn(l);
                 if (p.moe_q8) quantize_q8_1(p.mixed, p.xq, N, C, s);   // else xh holds the hc read's f16 of mixed
+                if (fold) {   // APR "Gyro": the folded gate|up experts read the rotated input (the router does not)
+                    quantize_q8_1_rot(p.mixed, p.xq_rot, N, C, m_.had_block, m_.had_signs_gu, s);   // prefill: managed is fine here
+                }
                 pf_sgemm(p, L.router, NEXP + 1, N, p.mixed, C, p.logits, NEXP + 1);
                 k_pf_top10<<<(C + 7) / 8, 256, 0, s>>>(p.logits, C, p.topi, p.topw);
                 ckc(cudaMemsetAsync(p.cnt, 0, NEXP * 4, s), "cnt");
@@ -1758,12 +1776,30 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 k_pf_jobbase<<<1, NEXP, 0, s>>>(p.cnt, p.jbase, p.njobs);
                 k_pf_fill<<<NEXP, PF_FILL_THREADS, 0, s>>>(p.topi, P, p.cnt, p.jbase, p.jobs_gu, p.jobs_dn);
                 if (p.moe_q8) {
-                    moe_gate_up_big(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_, p.xq, p.gu, s);
-                    moe_down_big(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.gu, p.part, s);
+                    moe_gate_up_big(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_, fold ? p.xq_rot : p.xq, p.gu, s);
+                    if (fold_dn) moe_h_rot(p.gu, p.hq_rot, ffs, P, m_.had_block, m_.had_signs_dn + L.ff0, s);
+                    moe_down_big(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.gu, p.part, s,
+                                 fold_dn ? p.hq_rot : nullptr);
                 } else {
-                    moe_gate_up_mma(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_, reinterpret_cast<const uint16_t*>(p.xh), p.gu, s);
-                    swiglu_h16(p.gu, ffs, P, p.h16, s);
-                    moe_down_mma(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.h16, p.part, s);
+                    // the tensor-core path. A folded layer's activations are rotated here first: the weights are
+                    // stored in the Hadamard basis, so the f16 operand has to be H (s * x), exactly as the decode
+                    // kernels rotate their q8_1 input
+                    if (fold) {
+                        rotate_f16(p.mixed, p.xh_rot, C, N, m_.had_block, b.signs_gu ? b.signs_gu : m_.had_signs_gu, s);
+                        moe_gate_up_mma(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_,
+                                        reinterpret_cast<const uint16_t*>(p.xh_rot), p.gu, s);
+                    } else {
+                        moe_gate_up_mma(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_,
+                                        reinterpret_cast<const uint16_t*>(p.xh), p.gu, s);
+                    }
+                    if (fold_dn) {
+                        swiglu_rot_f16(p.gu, p.h16_rot, ffs, P, m_.had_block,
+                                       (b.signs_dn ? b.signs_dn : m_.had_signs_dn) + L.ff0, s);
+                        moe_down_mma(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, reinterpret_cast<const uint16_t*>(p.h16_rot), p.part, s);
+                    } else {
+                        swiglu_h16(p.gu, ffs, P, p.h16, s);
+                        moe_down_mma(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.h16, p.part, s);
+                    }
                 }
                 if (staging && j == nk - 1) ckc(cudaEventRecord(p.ev_done[l & 1], s), "stage done");
                 // the shared expert: rows P + t of part

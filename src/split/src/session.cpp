@@ -469,6 +469,9 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         const int p = e_.pos();
         const auto tv = std::chrono::steady_clock::now();
         std::vector<int> o = e_.verify(rows);
+        if (produced == 0 && !o.empty() && is_eos(o[0]))   // diag: a first-token EOS (the lazy-slot 1-token bug): print the state that made it
+            std::fprintf(stderr, "session: FIRST-TOKEN EOS o[0]=%d pos=%d hist=%zu rows=%zu lane=%d eng_lane=%d\n", o[0], e_.pos(), e_.history().size(),
+                         rows.size(), lane_, e_.lane());
         if (produced == 0) {   // FNX_DUMP_FIRST_LOGITS=PATH (diagnostics): the full-vocabulary logits of each request's first token to PATH.<n> (float32)
             static const char* dump = std::getenv("FNX_DUMP_FIRST_LOGITS");
             static int dump_n = 0;

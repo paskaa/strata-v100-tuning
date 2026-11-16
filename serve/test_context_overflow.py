@@ -136,6 +136,31 @@ class ContextOverflow(unittest.TestCase):
                     self.assertEqual(status, 400, body)
                     self.assertIn("exceeds the context window", body["error"]["message"])
 
+    def test_wording_contract_single_point(self):
+        # docs/ERROR_WORDING_CONTRACT.md: every client-visible overflow phrase in one list.
+        # A wording change is a client-behavior change: update that doc and this test in the
+        # same PR and state the client impact check (Claude Code compact, Codex, plain client).
+        status, _, body = self.post("/v1/chat/completions", "max_tokens", 150722, 16)
+        self.assertEqual(status, 400, body)
+        message = body["error"]["message"]
+        self.assertTrue(message.startswith("request exceeds the context window"), message)
+        self.assertIn("prompt (150722 tokens)", message)
+        self.assertIn("requests are never truncated", message)
+        status, _, body = self.post("/v1/responses", "max_output_tokens", 150722, 16)
+        self.assertEqual(body["error"]["code"], "context_length_exceeded")
+        self.assertEqual(body["error"]["param"], "input")
+        status, _, body = self.post("/v1/messages", "max_tokens", 150722, 16)
+        message = body["error"]["message"]
+        self.assertTrue(message.startswith(
+            f"prompt is too long: 150722 tokens > {CTX - CTX_SLACK - 1} maximum; "), message)
+        self.assertIn("request exceeds the context window", message)
+        status, _, body = self.post("/v1/messages", "max_tokens", 1024, CTX)
+        message = body["error"]["message"]
+        self.assertTrue(message.startswith(
+            f"input length and `max_tokens` exceed context limit: 1024 + {CTX} > {CTX - CTX_SLACK}; "),
+            message)
+        self.assertIn("request exceeds the context window", message)
+
     def test_prepare_preserves_prompt_and_budget_limits(self):
         ids = [ord("x")] * 1024
         room = CTX - CTX_SLACK - len(ids)

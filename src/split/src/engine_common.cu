@@ -1466,7 +1466,10 @@ int Engine::draft_rows(const std::vector<const float*>& src, int T, const std::v
         gpu_ms = std::max(gpu_ms, ms);
     }
     last_draft_gpu_ms = gpu_ms;
-    if (const char* e = window_error(err, true)) throw std::runtime_error(std::string("draft: ") + e);
+    if (const char* e = window_error(err, true)) {
+        if (err & (2u | 16u)) throw DraftNaN(std::string("draft: ") + e);   // the draft layer's numerics: drop the drafts, keep the engine
+        throw std::runtime_error(std::string("draft: ") + e);   // a timed-out ring or barrier: hardware, the engine is not to go on
+    }
     int best = 0;
     for (int c = 1; c < NCARD; ++c)
         if (mtp_->cards[c].dv1 > mtp_->cards[c].dv0 && h_.bv[c] > h_.bv[best]) best = c;
@@ -1604,7 +1607,10 @@ std::vector<int> Engine::draft_lanes(const std::vector<DraftReq>& reqs) {
         gpu_ms = std::max(gpu_ms, ms);
     }
     last_draft_gpu_ms = gpu_ms;
-    if (const char* e = window_error(err, true)) throw std::runtime_error(std::string("draft_lanes: ") + e);
+    if (const char* e = window_error(err, true)) {
+        if (err & (2u | 16u)) throw DraftNaN(std::string("draft_lanes: ") + e);   // the draft layer's numerics: drop the drafts, keep the engine
+        throw std::runtime_error(std::string("draft_lanes: ") + e);
+    }
     for (int i = 0; i < nl; ++i) {
         if (!reqs[(size_t) i].cands) continue;
         std::vector<std::pair<float, int>>& cd = last_lane_cands[(size_t) i];

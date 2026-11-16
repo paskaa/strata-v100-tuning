@@ -5,6 +5,7 @@
 
 #include <functional>
 #include <map>
+#include <stdexcept>
 #include <vector>
 
 #include "kernels.hpp"
@@ -31,8 +32,15 @@ struct CardBuf {
     cudaStream_t st;
     cudaStream_t st2;                 // the shared expert, beside the routed ones
     cudaEvent_t fork, join;
+    cudaEvent_t fold_fork = nullptr, fold_join = nullptr;   // the folded input's rotation, on st2 beside the router
     float *R, *mixed, *bo_a, *bo_f, *inj_a, *inj_f, *hcs;
     void* xq;   // q8_1 rows
+    float* xrot = nullptr;    // APR "Gyro": the FFN input rotated for a folded layer (hadamard_rows)
+    void* xq_rot = nullptr;   // and its q8_1, what the folded gate|up experts read
+    void* hq_rot = nullptr;   // a folded layer's down input: h rotated and quantized (moe_h_rot), MAXT*TOPK rows
+    float* signs_gu = nullptr;   // this card's copy of the fold's sign tables (plain device memory: the managed ones
+    float* signs_dn = nullptr;   // stall the captured window graphs)
+    uint32_t* step_tab = nullptr;   // TQ2_T's step table (32768 words)
     float *qkvz, *ab;
     float* gdn_scratch;
     float *qg, *k, *v, *att;

@@ -5,6 +5,7 @@ struct MoeW {
     size_t row_a;        // row bytes
     int nrows, ncols;
     const char* const* ep;   // or each expert's matrix (VRAM or mapped host memory): DW::ep
+    const uint32_t* step = nullptr;   // TQ2_T's step table (the fold's codebook, one word a step), or null
 };
 __device__ __forceinline__ const char* moe_expert(const MoeW& w, int e) { return w.ep ? w.ep[e] : w.wa + (size_t) e * w.sa; }
 
