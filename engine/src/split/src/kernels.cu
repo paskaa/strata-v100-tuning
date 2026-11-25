@@ -652,6 +652,15 @@ __global__ void __launch_bounds__(HD) k_att_merge(AttRing r, const float* qg, co
     unsigned long long* nin = (unsigned long long*) r.next_in + (tag & 1) * set_sz;
     auto word = [&](unsigned long long* b, int step, int k) { return b + step * slot_sz + ((size_t) t * ATT_OWN + hl) * W + k; };
     auto mine = [&](int chunk, int k) { return part[((size_t) t * NQH + chunk * ATT_OWN + hl) * W + k]; };
+#if FNX_NCARD == 1
+    // one card: no ring, the one chunk is this card's; gate it straight out (word(in, NCARD - 2) would index -1 slot)
+    {
+        const int hg = g * ATT_OWN + hl;
+        const float m = mine(0, HD), z = mine(0, HD + 1), a = mine(0, i);
+        out[((size_t) t * ATT_OWN + hl) * HD + i] = a / z * sigm(qg[((size_t) t * NQH + hg) * 2 * HD + HD + i]);
+        return;
+    }
+#endif
     auto put = [&](unsigned long long* p, float v) {
         *(volatile unsigned long long*) p = (unsigned long long) __float_as_uint(v) | ((unsigned long long) tag << 32);
     };
@@ -707,6 +716,15 @@ __global__ void __launch_bounds__(HD) k_att_merge_a2a(AttRing r, const float* qg
     auto slot_of = [&](int sender, int owner) { return ((sender - owner - 1) % NCARD + NCARD) % NCARD; };   // 0 .. NCARD - 2 for sender != owner
     auto word = [&](unsigned long long* b, int step, int k) { return b + step * slot_sz + ((size_t) t * ATT_OWN + hl) * W + k; };
     auto mine = [&](int chunk, int k) { return part[((size_t) t * NQH + chunk * ATT_OWN + hl) * W + k]; };
+#if FNX_NCARD == 1
+    // one card: no ring, the one chunk is this card's; gate it straight out (word(in, NCARD - 2) would index -1 slot)
+    {
+        const int hg = g * ATT_OWN + hl;
+        const float m = mine(0, HD), z = mine(0, HD + 1), a = mine(0, i);
+        out[((size_t) t * ATT_OWN + hl) * HD + i] = a / z * sigm(qg[((size_t) t * NQH + hg) * 2 * HD + HD + i]);
+        return;
+    }
+#endif
     auto put = [&](unsigned long long* p, float v) {
         *(volatile unsigned long long*) p = (unsigned long long) __float_as_uint(v) | ((unsigned long long) tag << 32);
     };
@@ -894,6 +912,16 @@ __global__ void k_ring(Ring r, float* x, int T, const unsigned* tagp, int call, 
     };
     const unsigned tag = *tagp * 256u + (unsigned) call + 1u;
     const int n = gridDim.x * blockDim.x, tid = blockIdx.x * blockDim.x + threadIdx.x, g = r.card;
+#if FNX_NCARD == 1
+    // one card: no ring; the window sum is this card's own addend
+    for (int e = tid; e < T * NP; e += n) {
+        const int t = e / NP, p = e % NP;
+        const float2 v = ring_x2(x, m, T, t, p);
+        if (!(fabsf(v.x) <= RING_MAX && fabsf(v.y) <= RING_MAX)) atomicOr(r.err, 2u);
+        x[2 * e] = v.x; x[2 * e + 1] = v.y;
+    }
+    return;
+#endif
     // two buffer sets, alternating by tag: a card can start sum k+1 before a peer has drained sum k, never k+2
     const size_t in_set = (size_t) RSTEPS * r.rows * RCH * W, ag_set = (size_t) r.rows * N * W;
     unsigned long long* in = (unsigned long long*) r.in + (tag & 1) * in_set;
@@ -953,14 +981,22 @@ __global__ void k_ring_a2a(Ring r, float* x, int T, const unsigned* tagp, int ca
     const int g = r.card, n = gridDim.x * blockDim.x, tid = blockIdx.x * blockDim.x + threadIdx.x;
     static_assert(NCARD < 3 || NP <= 2 * (NCARD - 1) * RCH, "the one-hop sum's mailbox (2 sets x MAXT x NP words) must fit the ring's receive buffer");
     const size_t set_sz = (size_t) MAXT * NP;
+#if FNX_NCARD == 1
+    unsigned long long* mine = nullptr;   // one card: no cross-card mailbox (the ring's in buffer has 0 slots)
+#else
     unsigned long long* mine = (unsigned long long*) r.in + (tag & 1) * set_sz;
+#endif
     for (int e = tid; e < T * NP; e += n) {
         if (*(volatile const unsigned*) r.err & 1u) return;   // a peer never came: do not wait out every element's timeout
         const int t = e / NP, p = e % NP;
         const float2 v = ring_x2(x, m, T, t, p);
         if (!(fabsf(v.x) <= RING_MAX && fabsf(v.y) <= RING_MAX)) atomicOr(r.err, 2u);   // out of range (or NaN)
         const __half2 h = __floats2half2_rn(v.x, v.y);
+#if FNX_NCARD == 1
+        // one card: nothing to share; the window sum is this card's own addend
+#else
         *(volatile unsigned long long*) (mine + e) = (unsigned long long) *reinterpret_cast<const unsigned*>(&h) | ((unsigned long long) tag << 32);   // volatile: system-coherent, as the ring's words
+#endif
         float2 sum = make_float2(0.f, 0.f);
 #pragma unroll
         for (int src = 0; src < NCARD; ++src) {

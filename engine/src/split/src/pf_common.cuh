@@ -320,7 +320,7 @@ inline void pf_ring_run(const Ring& r, int dev, int g, float* x, int C, unsigned
             case PfRingOp::PACK:
                 if (rows(o.part) > 0)
                     k_pfr_pack<<<grid_for((size_t) rows(o.part) * N / 2), 256, 0, s>>>((const float2*) (x + (size_t) r0(o.part) * N),
-                                                                                       rows(o.part) * N / 2, (__half2*) r.send, err);
+                                                                                       rows(o.part) * N / 2, (__half2*) (NCARD == 1 ? own_ag : r.send), err);
                 break;
             case PfRingOp::ADD:
                 // the slot that arrived in host memory goes to device memory on the copy engine (asynchronous, beside the next chunk's

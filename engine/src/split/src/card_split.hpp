@@ -10,7 +10,7 @@ namespace fnx {
 // writes into every card; CUDA allows eight peer connections a card on PCIe, so nine cards at most, and nine fails the
 // head split: NCARD_MAX is the largest count that passes both). 2, 3, 4, 6, 8
 constexpr int NCARD_MAX = 8;
-constexpr bool ncard_ok(int n) { return n >= 2 && n <= NCARD_MAX && NQH % n == 0 && NVH % n == 0 && FF / 32 >= n; }
+constexpr bool ncard_ok(int n) { return n >= 1 && n <= NCARD_MAX && NQH % n == 0 && NVH % n == 0 && FF / 32 >= n; }
 
 // Value heads in key-head order (index i = k * (NVH / NKH) + s for value head s * NKH + k: a key head's value heads
 // side by side), dealt in n equal runs: card c takes i in [c NVH / n, (c + 1) NVH / n). Its key heads are the ones
