@@ -47,6 +47,8 @@ TypeInfo type_info(uint32_t t) {
         case T_Q5_K: return {256, 176};
         case T_Q6_K: return {256, 210};
         case T_IQ4_NL: return {32, 18};
+        case T_IQ2_XXS: return {256, 66};   // block_iq2_xxs: ggml_half d + uint16_t qs[32]
+        case T_IQ2_XS: return {256, 74};    // block_iq2_xs: ggml_half d + uint16_t qs[32] + uint8_t scales[8]
         case T_IQ3_XXS: return {256, 98};
         case T_IQ3_S: return {256, 110};
         case T_IQ2_S: return {256, 82};

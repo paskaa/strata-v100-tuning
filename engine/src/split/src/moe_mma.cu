@@ -49,6 +49,7 @@ void moe_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int n
         case T_IQ3_S: mma_launch<T_IQ3_S>(w, jobs, njobs, njobs_cap, x, out, s); break;
         case T_IQ3_XXS: mma_launch<T_IQ3_XXS>(w, jobs, njobs, njobs_cap, x, out, s); break;
         case T_IQ2_S: mma_launch<T_IQ2_S>(w, jobs, njobs, njobs_cap, x, out, s); break;
+        case T_IQ2_XXS: mma_launch<T_IQ2_XXS>(w, jobs, njobs, njobs_cap, x, out, s); break;
         default: throw std::runtime_error("moe_mma: expert type " + std::to_string(A.type) + " not handled");
     }
     ck_launch("moe_mma");

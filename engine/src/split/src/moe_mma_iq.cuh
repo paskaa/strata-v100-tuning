@@ -229,6 +229,44 @@ template <> struct MmTile<T_IQ3_XXS> {
 };
 
 // IQ2_S: 82 bytes = d, qs[32] (grid index low bytes, 4 per sub-block), signs[32] (4 per sub-block), qh[8], scales[8]; 10-bit grid index of 8 values
+template <> struct MmTile<T_IQ2_XXS> {
+    // IQ2_XXS: 66 bytes = d (f16) + qs[32] u16; one 32-value sub-block is 8 bytes: 4 grid indices (each a 256-entry
+    // iq2xxs_grid row covering 8 values) then 4 bytes of four 7-bit sign indices + a 4-bit scale in the top 4 bits.
+    uint32_t dq, w0, w1;
+    int ib;
+    bool live, item;
+    __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int kc) {
+        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR, row = row0 + r;
+        item = u * 32 < kc;
+        live = item && row < nrows;
+        ib = (k0 % 256) / 32 + u;
+        if (live) {
+            const uint8_t* b = (const uint8_t*) we + (size_t) row * row_a + (size_t) (k0 / 256) * 66;
+            dq = mq_ld16(b);
+            w0 = mq_ld32(b + 2 + 8 * ib);
+            w1 = mq_ld32(b + 2 + 8 * ib + 4);
+        }
+    }
+    __device__ __forceinline__ void put(int, int, __half* sw) const {
+        if (!item) return;
+        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR;
+        if (!live) {
+            mq_zero32(sw + r * MM_LD + u * 32);
+            return;
+        }
+        const float d = mq_half(dq) * (0.5f + (float) (w1 >> 28)) * 0.25f;   // ggml dequantize_iq2_xxs' scale
+        float f[32];
+#pragma unroll
+        for (int il = 0; il < 4; ++il) {
+            const uint64_t grid = iq2xxs_grid[(w0 >> (8 * il)) & 0xFF];
+            const uint32_t signs = ksigns_iq2xs[(w1 >> (7 * il)) & 0x7F];
+            mq_signed4(f + 8 * il, (uint32_t) grid, d, signs, 0);
+            mq_signed4(f + 8 * il + 4, (uint32_t) (grid >> 32), d, signs, 4);
+        }
+        mq_put32(sw + r * MM_LD + u * 32, f);
+    }
+};
+
 template <> struct MmTile<T_IQ2_S> {
     uint32_t dq, qs, sg, qh, sc;
     int ib;

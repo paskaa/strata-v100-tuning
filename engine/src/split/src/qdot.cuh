@@ -105,11 +105,13 @@ template <> struct qtraits<T_IQ4_XS>  { static constexpr int qk = QK_K;   static
 template <> struct qtraits<T_IQ3_S>   { static constexpr int qk = QK_K;   static constexpr int qi = QI3_S; };
 template <> struct qtraits<T_IQ3_XXS> { static constexpr int qk = QK_K;   static constexpr int qi = QI3_XXS; };
 template <> struct qtraits<T_IQ2_S>   { static constexpr int qk = QK_K;   static constexpr int qi = QI2_S; };
+template <> struct qtraits<T_IQ2_XXS> { static constexpr int qk = QK_K;   static constexpr int qi = QI2_XXS; };   // IQ2_XXS: grid + 7-bit signs, one scale per 256
+template <> struct qtraits<T_IQ2_XS>  { static constexpr int qk = QK_K;   static constexpr int qi = QI2_XS; };    // IQ2_XS: 9-bit grid index + 7-bit sign index, two 16-value scales
 
 // VDR = vec dot ratio: contiguous ints one thread handles per call in the decode (MMVQ) kernels
 constexpr int VDR_Q4_0 = 2, VDR_Q5_0 = 2, VDR_Q5_1 = 2,   // VDR_Q5_0: APR backfill, ggml's VDR_Q5_0_Q8_1_MMVQ value
                VDR_Q8_0 = 2, VDR_Q4_K = 2, VDR_Q5_K = 2, VDR_Q6_K = 1, VDR_IQ4_NL = 2, VDR_IQ4_XS = 4,
-              VDR_IQ3_S = 2, VDR_IQ3_XXS = 2, VDR_IQ2_S = 2;
+              VDR_IQ3_S = 2, VDR_IQ3_XXS = 2, VDR_IQ2_S = 2, VDR_IQ2_XXS = 2, VDR_IQ2_XS = 2;   // VDR_IQ2_XXS / VDR_IQ2_XS: ggml's *_Q8_1_MMVQ values
 
 // ---------------------------------------------------------------- helpers (vecdotq.cuh)
 static __device__ __forceinline__ int get_int_b2(const void * x, const int & i32) {
@@ -547,6 +549,38 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
 
 // The three i-quant dots below are the CUDA ones (__vcmpne4 / __vsub4 sign expansion); a HIP build runs iqdot_hip.cuh's fnx_ variants
 // instead and compiles these only as tools/iqdot_test.cu's reference.
+static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    const block_iq2_xxs * bq2 = (const block_iq2_xxs *) vbq + kbx;
+
+    const int q2 = get_int_b2(bq2->qs, iqs);
+    const uint8_t * aux8 = (const uint8_t *) &q2;
+    const uint32_t aux32 = get_int_b2(bq2->qs, iqs + 1);
+
+    int sumi = 0;
+#pragma unroll
+    for (int k0 = 0; k0 < 8; k0 += 2) {
+        const uint2 grid_pos = ((const uint2*)iq2xxs_grid)[aux8[k0/2]];
+        const uint32_t signs = unpack_ksigns(aux32 >> (7 * k0 / 2));
+
+        const int signs0 = __vcmpne4(signs & 0x08040201, 0);
+        const int grid0 = __vsub4(grid_pos.x ^ signs0, signs0);
+        const int u0 = get_int_b4(bq8_1[iqs/2].qs, k0 + 0);
+        sumi = qd_dp4a(grid0, u0, sumi);
+
+        const int signs1 = __vcmpne4(signs & 0x80402010, 0);
+        const int grid1 = __vsub4(grid_pos.y ^ signs1, signs1);
+        const int u1 = get_int_b4(bq8_1[iqs/2].qs, k0 + 1);
+        sumi = qd_dp4a(grid1, u1, sumi);
+    }
+
+    const int ls = aux32 >> 27 | 1;  // (scale * 2 + 1)
+    sumi = sumi * ls / 8;           // (sumi * scale + sumi / 2) / 4
+    const float d = __half2float(bq2->d) * __low2float(bq8_1[iqs/2].ds);
+    return d * sumi;
+}
+
 static __device__ __forceinline__ float vec_dot_iq2_s_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
