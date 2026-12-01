@@ -21,6 +21,7 @@ output or add a protocol ID to make it appear standard. The draft becomes final 
 - [Profile and settings](#profile-and-settings)
 - [Workload and scoring](#workload-and-scoring)
 - [Measurements](#measurements)
+- [Comparing configurations](#comparing-configurations-two-objectives-one-front)
 - [Result contract](#result-contract)
 - [Submit and review](#submit-and-review)
 - [Activation checklist](#activation-checklist)
@@ -291,6 +292,50 @@ slow samples. A partial sample set keeps its actual `n`; do not imply that three
 Do not pool prompt sizes, quantizations, configurations, or concurrency levels. Optional concurrency has per-request
 records plus per-round aggregates and separate summaries. Three rounds are too few to advertise a stable p95.
 Quality scores remain separate from throughput; an incorrect answer must not disappear from the report.
+
+### Comparing configurations: two objectives, one front
+
+The two numbers a reader wants are not the same, and they pull against each other.
+
+- **Single-request speed** is `decode_tps` from the required performance cases, where every request runs alone at
+  concurrency `1`. This is what one user experiences.
+- **Aggregate throughput** is `concurrency_rounds.aggregate_tps` from the optional concurrency stage: how many
+  output tokens the server turns out when several requests are in flight together.
+
+Neither is wrong and neither replaces the other, so the protocol does not combine them into a score and has no
+universal combined score. It compares them on two axes and reports the configurations that nothing beats.
+
+**Dominance.** Configuration B dominates A when B's median `decode_tps` is at least A's *and* B's median
+`aggregate_tps` is at least A's, with at least one strictly greater. The **Pareto front** is the set of
+configurations no other measured configuration dominates. Everything else is strictly worse to publish as an
+improvement, whatever its single number looks like.
+
+Each point of the front is reported as a pair, always both:
+
+| Quantisation | Build and settings | Single-request `decode_tps` | Concurrent `aggregate_tps` | Dominates |
+| --- | --- | --- | --- | --- |
+
+**Sweep protocol.** Vary the concurrency level, not the workload: `1`, `2`, `4`, `8`, `16`, each level using the
+rules of the optional concurrency stage - all requests of a round released together, wait for the whole round,
+three rounds, same output caps, same fixtures. Testing another capacity is another run, so a sweep is several runs
+of this protocol, never one run with a wider batch. For each level record the round aggregates *and* each
+request's own `decode_tps`, because a level where the aggregate climbs while the per-request rate collapses is
+still a usable point: it is a configuration for many jobs, and the front says exactly that.
+
+**Reading it.** A level or a configuration is outside the front only when something else is at least as good on
+both axes. Three readings matter:
+
+- A configuration whose `aggregate_tps` rises but whose `decode_tps` falls is not better for anyone running one
+  request; it belongs on the front only alongside the configuration it trades against, never replacing it.
+- A level where the three rounds of `aggregate_tps` disagree widely, or where one round carries a failed or
+  cancelled request, is evidence of head-of-line blocking rather than of throughput. Publish the rounds; do not
+  average them away.
+- A quantisation whose aggregate holds while its single-request rate holds too is the only kind of improvement a
+  reader can trust, because nothing else was given up.
+
+This section is a convention for reading saved results. The runner does not emit the front, and a report does not
+need it to be conforming; it needs the underlying `decode_tps` and `concurrency_rounds` records, which it already
+has.
 
 ## Result contract
 

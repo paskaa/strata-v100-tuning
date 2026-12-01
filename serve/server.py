@@ -205,14 +205,12 @@ def write_temporary(path: Path, parts: list) -> None:
 # #458: the trailing effort turn ("effort_position": "end"); low is the template's own sentence, medium (which the
 # template says nothing for: no xhigh sentence is medium there) says it, since the xhigh one stays at the top
 EFFORT_TURN = "<|im_start|>system\n{}<|im_end|>\n"
-EFFORT_TEXT = {"low": "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the "
-                      "conclusion without unnecessary elaboration.",
-               "medium": "Reasoning effort is set to medium. Think as much as the task needs, without unnecessary "
-                         "elaboration.",
-               # the template's own xhigh sentence (chat_template.jinja), which #728's recovery swaps for the low one
-               "xhigh": "Reasoning effort is set to xhigh. Please think carefully through the task, validate key "
-                        "assumptions, consider plausible alternatives, and prioritize correctness, consistency, and "
-                        "clarity in the final answer."}
+# 中文全链路：文案与 chat_template.jinja 的 reasoning_instructions 逐字一致（low / xhigh），medium 模板不写
+# 指令而 effort_end 需要一个，故自行给定。HIGH_EFFORT / LOW_EFFORT（#728 loop recovery）随之成为中文。
+EFFORT_TEXT = {"low": "思考强度设为低。请用中文简要思考，直接给出结论，不作多余展开。",
+               "medium": "思考强度设为中。按任务需要思考，不作多余展开。",
+               "xhigh": "思考强度设为最高。请仔细推敲任务、检验关键假设、考虑可行替代方案，思考过程与回答"
+                        "一律使用中文，并优先保证正确性、一致性与清晰度。"}
 VISION_START = "<|vision_start|>"
 # #606: a reply that repeats one token this many times in a row is ended there ("length"): a model in a loop, or a
 # broken state that answers one token forever (an issue saw 36,689 tokens of "!"). The config's "repeat_stop_tokens"

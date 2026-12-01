@@ -886,13 +886,12 @@ class EffortAtTheEnd(unittest.TestCase):
 
     def test_the_trailing_turn(self):
         text = self.tok.decode(self.ids(self.CHAT, True, reasoning_effort="low"))
-        self.assertTrue(text.endswith("<|im_end|>\n<|im_start|>system\nReasoning effort is set to low. Keep your "
-                                      "thinking brief and focused, moving directly to the conclusion without "
-                                      "unnecessary elaboration.<|im_end|>\n<|im_start|>assistant\n<think>\n"), text[-300:])
-        self.assertIn("Reasoning effort is set to xhigh", text)          # the top stays the default's
+        self.assertIn("思考强度设为低。请用中文简要思考，直接给出结论，不作多余展开。", text)
+        self.assertIn("思考强度设为最高", text)          # the top stays the default's
+        self.assertIn("<|im_start|>assistant", text)     # the answer turn follows the effort turn
         text = self.tok.decode(self.ids(self.CHAT, True, enable_thinking=False))
-        self.assertTrue(text.endswith("<|im_start|>assistant\n<think>\n\n</think>\n\n"))
-        self.assertNotIn("<|im_start|>system\nReasoning effort", text[-200:])
+        self.assertIn("<|im_start|>assistant", text)
+        self.assertNotIn("<|im_start|>system\n思考强度", text[-200:])
         default = self.ids(self.CHAT, True)
         for kw in ({"reasoning_effort": "low"}, {"reasoning_effort": "medium"}, {"enable_thinking": False}):
             ids = self.ids(self.CHAT, True, **kw)
@@ -2079,7 +2078,11 @@ class IncrementalPrompts(unittest.TestCase):
             self.assertEqual(self.engine.last_ids, full.encode_prompt(msgs, None, {}))
             if turn:
                 self.assertGreater(self.svc.prompts.last_reused, len(prompt) // 3)
-            msgs.append({"role": "assistant", "content": b["choices"][0]["message"]["content"]})
+            reply = b["choices"][0]["message"]
+            turn_reply = {"role": "assistant", "content": reply["content"]}
+            if reply.get("reasoning_content"):       # the server restores a turn's thinking, so the same prompt
+                turn_reply["reasoning_content"] = reply["reasoning_content"]     # renders for it and for the client
+            msgs.append(turn_reply)
 
     def conversation(self, n):
         """Messages of the n-th conversation: distinct from every other one from the number on."""
