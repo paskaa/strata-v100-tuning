@@ -25,6 +25,7 @@
 
 #include "strata/core/expert_source.hpp"
 #include "strata/core/flag_order.hpp"
+#include "strata/core/latent_dense.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
 #include "strata/kernels/sampler.hpp"
@@ -433,6 +434,9 @@ public:
         if (bal_ != nullptr && m_bal_ != nullptr) bal_->on = !paused;
     }
     bool pcie_balance_on() const { return bal_ != nullptr && m_bal_ != nullptr; }
+    /// A session-level shared latent D/U pair (allocated and uploaded elsewhere, e.g. the engine): the init
+    /// borrows it instead of carving its own and uploading.  Set before `init`.
+    void set_shared_latent(LatentDeviceDU du) { shared_du_ = du; }
 
     double ms_wait = 0, ms_pool = 0, ms_host = 0, ms_commit = 0;
     int64_t windows = 0;
@@ -770,6 +774,25 @@ private:
     int32_t* one_ = nullptr;           ///< device {1}: the n_keep of a one-token window, which commits itself
     float *sh_gate_ = nullptr, *sh_up_ = nullptr, *sh_g_ = nullptr;
     float* hist_snap_ = nullptr;                              // T * NG_HIST * NG_HC_DIM
+    // latent MoE (new files; non-latent paths leave every pointer null)
+    bool latent_ = false;
+    strata::core::LatentDense lat_dense_;
+    int lat_fmt_ = 8;   // Q4DU: the dense pack's format (8 = Q8_0, 4 = Q4_0), set at open
+    strata::core::LatentA lat_a_;
+    std::vector<int32_t> lat_labels_;                     ///< [layers*E] per-layer group labels, from labels.bin
+    int32_t* lat_labels_dev_ = nullptr;                   ///< device copy, uploaded once at init
+    LatentDeviceDU lat_du_;       ///< arena-owned or borrowed from shared_du_
+    LatentDeviceDU shared_du_;    ///< set by the stage, or taken from the session on device 0
+    float *lat_xl_ = nullptr, *lat_yl_ = nullptr;         ///< [T*G, ELL] and [T*K, ELL]
+    void *lat_xq_ = nullptr, *lat_xlq_ = nullptr, *lat_uq_ = nullptr, *hq_dev_ = nullptr;
+    uint8_t* h_latxlq_ = nullptr;   ///< mapped host mirror of the D stage's f32 lat_xl_ rows (the CPU share's A input; row t*G + g)
+    uint8_t* m_latxlq_ = nullptr;
+    uint8_t* m_latact0_ = nullptr;   ///< DESIGN-4: the D rows quantized Q8_0 (mapped host, the jobs read it)
+    uint8_t* lat_act0_dev_ = nullptr;   ///< the write-path cut: the device scratch the kernel fills (fixed ~0.6MB)
+    uint32_t* h_xlseq_ = nullptr;   ///< edge0: the D stage's doorbell (STORE of l+1 after the D2H copy node)
+    void* m_xlseq_ = nullptr;
+    int64_t lat_blob_ = 0;
+    int64_t lat_H_ = 0, lat_ELL_ = 0, lat_I_ = 0; int lat_G_ = 0, lat_E_ = 0, lat_K_ = 0;
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
 };
 

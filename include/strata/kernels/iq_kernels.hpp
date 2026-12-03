@@ -22,8 +22,16 @@ size_t iq_row_bytes(int ggml_type, int64_t n) noexcept;
 /// q8_1 blocks for `n_rows` rows of `n_cols` floats (n_cols a multiple of 32): y is n_rows * n_cols/32 blocks.
 void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y, void* stream);
 
+// probe_q8gpu.cu (DESIGN-4): the q8_0 quantizer for the latent act rows - warp-reduce amax,
+// d = amax/127 f16, q = roundf(x * (1/d)) clamped: bit-exact to quantize_row_q8_0_ref
+// (probe_std, 2M blocks x2 zero diff; the 1/d MULTIPLICATION matters - x/d drifts at half-points).
+void quantize_q8_0_rows(const float* x, long long n_rows, long long n_cols, void* y, void* stream);
+
 /// y[c][r] = W[r] . x[c] for `ncols` columns of q8_1 activations (x stride n_in/32 blocks per column).
 void iq_mmvq(int ggml_type, const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
+
+/// A latent D/U pack's fmt (the Q4DU format tag: 4 = Q4_0 rows, 8 = Q8_0 rows) to the ggml type iq_mmvq wants.
+inline int lat_dense_fmt_to_type(int fmt) { return fmt == 4 ? 2 : 8; }
 
 /// Dequantize `n` contiguous values (n a multiple of 256) to fp16 / fp32; fp16 times `*scale` when given (device:
 /// an NVFP4 expert's s_down, read by the kernel itself so the source may be released right after it).
@@ -109,6 +117,18 @@ void hadamard_rows_f16(uint16_t* x, int64_t rows, int64_t width, int block, cons
 /// A device copy (on the current device) of the host sign vector `host` of `width` signs, made on first use and
 /// kept for the process.  Call it at setup, not inside a CUDA graph capture.  nullptr for a nullptr `host`.
 const float* hadamard_device_signs(const float* host, int width);
+/// Q3_K shared column scales (make_latent_a_q3k.py): the pack's gate/up rows are A * diag(s), so the engine feeds
+/// every expert activation x already multiplied by 1/s (in the stored basis): (A diag(s)) (diag(1/s) x) = A x.
+/// The multiply happens ONCE, where the D stage's f32 xl rows are produced, before every consumer quantizes them
+/// (the GPU experts' q8_1, the act0 q8_0, the CPU pool's f32 doorbell) - native_quant_act does NOT multiply again.
+/// `lat_colscale_rows` scales `rows` rows of `width` in place by `inv` (a DEVICE vector of `width` factors).
+/// `lat_gu_colscale_host` (defined in expert_layout.cpp) is the layer's host 1/s vector or nullptr when the pack
+/// has no scales (then *width, when non-null, is its n_embd, else 0); `lat_gu_colscale_dev` returns the device
+/// copy (made on first use, kept for the process - call it outside a CUDA graph capture), nullptr when the pack
+/// has no scales or `width` differs from the stored n_embd.
+void lat_colscale_rows(float* x, int64_t rows, int width, const float* inv, void* stream);
+const float* lat_gu_colscale_host(int layer, int* width = nullptr);
+const float* lat_gu_colscale_dev(int layer, int width);
 
 /// EXPDEC (STRATA_EXPDEC, docs/EXPERTDEC.md): `native_expert_grouped` stages the group's q8_1 activations in shared
 /// memory and computes several rows per lane, the same sums per (row, entry) as the default kernels (bitwise), for

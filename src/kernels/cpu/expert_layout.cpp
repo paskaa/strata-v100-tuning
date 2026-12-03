@@ -539,6 +539,14 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
                 // default, so the header wins.
                 const size_t at = line.find("(n_expert ");
                 if (at != std::string::npos) L.n_expert = std::atoll(line.c_str() + at + 10);
+                // v6 (latent A-only, e.g. Edge0-145B-NVFP4): the routed experts run on the latent width, not the
+                // hidden one, and the engine must apply the D/U projections around them.  The header is the only
+                // place the engine can learn the latent geometry (the experts.bin blob size alone cannot say it),
+                // so a pack that declares it and an engine that cannot run a latent MoE both fail loudly below.
+                const size_t ae = line.find("(expert_embd ");
+                if (ae != std::string::npos) L.expert_embd = std::atoll(line.c_str() + ae + 13);
+                const size_t af = line.find("(expert_ff ");
+                if (af != std::string::npos) L.expert_ff = std::atoll(line.c_str() + af + 12);
             }
             continue;
         }
@@ -550,7 +558,12 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
             return false;
         }
         NativeFmt f;
-        if (!native_fmt((int) gt, (int) dt, H, FF, f, err)) return false;
+        // A v6 latent A-only pack declares the expert widths; a plain pack keeps the hidden width (H / FF).  The
+        // blob size check below then validates the declared geometry against the file (a wrong declaration fails
+        // loudly here, not with garbage answers).
+        const int64_t e_embd = L.expert_embd ? L.expert_embd : H;
+        const int64_t e_ff = L.expert_ff ? L.expert_ff : FF;
+        if (!native_fmt((int) gt, (int) dt, e_embd, e_ff, f, err)) return false;
         if (f.bytes != blob) {
             err = "native_experts.txt: layer " + std::to_string(l) + " blob is " + std::to_string(blob) +
                   " B but its formats make " + std::to_string(f.bytes);
@@ -645,9 +658,54 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
             }
         }
     }
+    // Q3_K + shared column scales (make_latent_a_q3k.py): scales/l{l}.f32 beside the manifest holds s, the gate/up
+    // rows are A*diag(s), and the D stage's xl rows are multiplied by 1/s where they are produced (verify.cpp /
+    // prefill.cpp, lat_colscale_rows) so every consumer - the GPU experts' q8_1, act0, the CPU pool's f32
+    // doorbell - sees scaled rows; native_quant_act does NOT multiply. All or none: a half-scaled pack is refused
+    // rather than run wrong.
+    {
+        std::ifstream probe(pack_dir + "/scales/l0.f32");
+        if (probe) {
+            static std::vector<float> inv;   // outlives g_layout (its copied NativeFmt points into this)
+            inv.clear();
+            inv.reserve((size_t) n_layers * (size_t) L.expert_embd);
+            for (int64_t l = 0; l < n_layers; ++l) {
+                const int64_t n = L.fmt[(size_t) l].n_embd;
+                if (n != L.expert_embd) {   // the reserve above assumes one width; a mixed pack would realloc
+                    err = "scales: layer " + std::to_string(l) + " has n_embd " + std::to_string(n) +
+                          ", the manifest says " + std::to_string(L.expert_embd);
+                    return false;
+                }
+                const std::string p = pack_dir + "/scales/l" + std::to_string(l) + ".f32";
+                std::ifstream f(p, std::ios::binary);
+                if (!f) { err = "scales: " + p + " is missing (all-or-none)"; return false; }
+                std::vector<float> s((size_t) n);
+                f.read((char*) s.data(), (std::streamsize) (s.size() * sizeof(float)));
+                if (f.gcount() != (std::streamsize) (s.size() * sizeof(float))) {
+                    err = "scales: " + p + " is short";
+                    return false;
+                }
+                L.fmt[(size_t) l].gu_colscale = inv.data() + inv.size();
+                for (float v : s) inv.push_back(v > 0.0f ? 1.0f / v : 1.0f);
+            }
+        }
+    }
     g_layout = L;
     return true;
 #endif
 }
 
 }  // namespace strata::kernels::cpu
+
+namespace strata::kernels {   // lat_gu_colscale_host: the GPU-side colscale multiplier's data source (iq_kernels.cu)
+
+const float* lat_gu_colscale_host(int layer, int* width) {
+    const cpu::ExpertLayout& L = cpu::expert_layout();
+    if (width != nullptr) *width = 0;
+    if (layer < 0 || (size_t) layer >= L.fmt.size()) return nullptr;
+    const float* s = L.fmt[(size_t) layer].gu_colscale;
+    if (s != nullptr && width != nullptr) *width = (int) L.fmt[(size_t) layer].n_embd;
+    return s;
+}
+
+}  // namespace strata::kernels

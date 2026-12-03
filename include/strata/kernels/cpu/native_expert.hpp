@@ -54,6 +54,10 @@ struct NativeFmt {
     int layer = -1;                     ///< the layer this format belongs to (set by expert_layout_load; STRATA_ACT_DUMP only)
     const float* gu_signs = nullptr;    ///< n_embd signs for x (nullptr: identity)
     const float* d_signs = nullptr;     ///< n_ff signs for h (nullptr: identity)
+    /// Q3_K latent A-only (make_latent_a_q3k.py): the gate/up rows are A*diag(s); this is the layer's host 1/s
+    /// vector (n_embd floats) that the D stage multiplies x by (lat_colscale_rows), or nullptr when the pack has
+    /// no scales.  Owned by the process-wide layout, not by this format.
+    const float* gu_colscale = nullptr; ///< n_embd 1/s factors (nullptr: identity)
 };
 constexpr int kNvfp4Type = 40;
 constexpr size_t kNvfp4Tail = 16;

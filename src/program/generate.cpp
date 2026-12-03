@@ -51,6 +51,7 @@
 #include "strata/core/remote_experts.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/peer_experts.hpp"
+#include "strata/core/latent_share.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/layout.hpp"
 #include "strata/core/session.hpp"
@@ -211,6 +212,60 @@ static void df2_tap_dump(const float* dev, int64_t rows, int64_t pos0, int64_t f
         std::fclose(f);
     }
 }
+
+// The session-level latent D/U pair: uploaded once here, then shared by the prompt arm (Prefill::set_shared_latent)
+// and the verify windows (Verifier::set_shared_latent); a non-latent pack leaves both pointers null and load returns true.
+namespace {
+struct LatentTab {
+    strata::core::LatentDense dense;
+    strata::core::LatentDeviceDU du;
+    std::vector<int32_t> labels;    // (n_layers * E) group labels, read from labels.bin beside the A pack
+    int64_t lat_H = 0, lat_ELL = 0, lat_I = 0;
+    int lat_G = 8, lat_E = 0;
+    bool latent = false;
+    bool load(const strata::core::ModelGeometry& g, std::string& err) {
+        const auto& lay0 = strata::kernels::cpu::expert_layout();
+        if (!(lay0.native && !lay0.fmt.empty() && lay0.fmt[0].n_embd != (int64_t) g.n_embd)) return true;
+        latent = true;
+        lat_H = (int64_t) g.n_embd;
+        lat_ELL = lay0.fmt[0].n_embd;
+        lat_I = lay0.fmt[0].n_ff;
+        lat_E = (int) g.n_expert;
+        const char* f = std::getenv("STRATA_LATENT_DENSE");
+        if (f == nullptr || f[0] == 0) { err = "the latent layout needs STRATA_LATENT_DENSE=<latent_dense_q8.bin>"; return false; }
+        if (!dense.open(f, g.n_layers, 8, (int64_t) g.n_embd, lay0.fmt[0].n_embd, err)) { err = "latent dense: " + err; return false; }
+        {   // labels.bin beside the A pack (STRATA_LATENT_A): one int32 group label per (layer, expert)
+            const char* apack = std::getenv("STRATA_LATENT_A");
+            if (apack == nullptr || apack[0] == 0) { err = "latent dense: STRATA_LATENT_A is required"; return false; }
+            std::string lp = apack;
+            const size_t slash = lp.find_last_of('/');
+            lp = slash == std::string::npos ? std::string("labels.bin") : lp.substr(0, slash + 1) + "labels.bin";
+            std::FILE* lf = std::fopen(lp.c_str(), "rb");
+            if (lf == nullptr) { err = "latent dense: " + lp + " missing"; return false; }
+            labels.resize((size_t) g.n_layers * (size_t) g.n_expert);
+            const size_t got = std::fread(labels.data(), sizeof(int32_t), labels.size(), lf);
+            std::fclose(lf);
+            if (got != labels.size()) { err = "latent dense: " + lp + " is too small"; return false; }
+        }
+        // upload the D/U pair once, then hand it to every verify window through the session globals
+        if (cudaMalloc((void**) &du.d, (size_t) g.n_layers * dense.d_bytes()) != cudaSuccess ||
+            cudaMalloc((void**) &du.u, (size_t) g.n_layers * dense.u_bytes()) != cudaSuccess) {
+            err = "latent dense: the D/U device upload does not fit";
+            return false;
+        }
+        du.first = 0;
+        for (int64_t l = 0; l < g.n_layers; ++l) {
+            const cudaError_t cd = cudaMemcpy(du.d_at(l, dense), dense.d(l), dense.d_bytes(), cudaMemcpyHostToDevice);
+            const cudaError_t cu = cd == cudaSuccess ? cudaMemcpy(du.u_at(l, dense), dense.u(l), dense.u_bytes(),
+                                                                  cudaMemcpyHostToDevice) : cd;
+            if (cu != cudaSuccess) { err = "latent dense: the D/U upload failed at layer " + std::to_string(l); return false; }
+        }
+        strata::core::latent_shared_d() = du.d;
+        strata::core::latent_shared_u() = du.u;
+        return true;
+    }
+} lat_tab;
+}  // namespace
 
 // logprobs=K / allowed=...: one `LP` line for the token just emitted, from `ver`'s head
 // logits for the window row it came from (before sampling, penalties and temperature).
@@ -7893,6 +7948,12 @@ int main(int argc, char** argv) {
     mem_mark("the weights, the session and the drafter");
     strata::core::ExpertCache xcache;
     // THE HEAD BEFORE THE CACHE: the native head and the logits are allocated above, before the expert arena (#620)
+    // latent MoE: the session D/U pair is loaded BEFORE anything sizes a cache, so the verify windows share it
+    // (the session globals) instead of allocating a copy inside each window's arena.
+    if (!lat_tab.load(g, err)) {
+        std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+        return 1;
+    }
     const bool auto_cache = o.expert_cache < 0;
     bool reserve_adapted = false;   // #496: the auto sizing lowered the reserve so a small card's cache fits
     // --pipeline-windows: what it allocates on CUDA0 after the cache (see kPipeWindowMib)
@@ -8938,11 +8999,29 @@ int main(int argc, char** argv) {
     for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0)
         drive.d.remote[drive.d.remote_count++] = &remote_experts[(size_t) r];
     drive.d.peer = peer.valid() ? &peer : nullptr;
+    if (peer.valid() && lat_tab.latent) {   // latent MoE: the peer computes A-only and packs q8_1 hq rows for the primary's U
+        peer.bind_latent(lat_tab.labels.data(), lat_tab.lat_E, lat_tab.lat_ELL, lat_tab.lat_I, lat_tab.lat_H, lat_tab.lat_G);
+        // knife-0 (STRATA_LATENT_U_GPU) is what runs U from the peer's q8_1 hq rows (latent_u_matvec), so it must stay
+        // on when a peer serves latent experts.
+        if (const char* v = std::getenv("STRATA_LATENT_U_GPU"); v == nullptr || std::atoi(v) == 0) {
+            setenv("STRATA_LATENT_U_GPU", "1", 1);
+            std::fprintf(stderr, "strata generate: latent + peer: forcing STRATA_LATENT_U_GPU=1 "
+                                 "(the peer packs q8_1 hq rows for the primary's U)\n");
+        }
+    }
     drive.d.hit_cpu_order = o.expert_cache_cpu_order;
     drive.d.split_rows = !o.no_split_rows;
     drive.d.pool = &pool;
     drive.d.src = srcp;
     drive.d.n_expert = g.n_expert;
+    drive.d.latent = lat_tab.latent;
+    drive.d.lat_H = lat_tab.lat_H;
+    drive.d.lat_ELL = lat_tab.lat_ELL;
+    drive.d.lat_I = lat_tab.lat_I;
+    drive.d.lat_G = lat_tab.lat_G;
+    drive.d.lat_E = lat_tab.lat_E;
+    drive.d.lat_dense = lat_tab.latent ? &lat_tab.dense : nullptr;
+    drive.d.lat_labels = lat_tab.labels.empty() ? nullptr : lat_tab.labels.data();
     drive.d.jobs.resize((size_t) K);
     // P1.8 (PR 4972, re-checked as residency changes): when every routed expert sits in the GPU caches the decode reads nothing
     // from the file tier, and its Linux defaults (io prefetch, the decode gate) and the routing-aware prefetch only cost time.

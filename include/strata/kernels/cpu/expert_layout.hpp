@@ -29,6 +29,11 @@ struct ExpertLayout {
     /// and up in shard 3 (native_experts.txt v4, the `gate,up,down` shard column).
     std::vector<std::string> gguf_file;
     int version = 0;                      ///< native_experts.txt's header version (0 = none given)
+    /// v6 (latent A-only, e.g. Edge0-145B-NVFP4): the routed experts' input / intermediate widths, from the header
+    /// "(expert_embd N, expert_ff M)".  0 = not declared, the expert geometry is the hidden width (a plain pack);
+    /// when nonzero and different from n_embd, the engine must run the routed experts in the latent space and apply
+    /// the D/U projections (latent MoE) around them.
+    int64_t expert_embd = 0, expert_ff = 0;
     uint64_t max_blob = BLOB;
     uint64_t total = 0;                   ///< experts.bin size
 
@@ -108,6 +113,8 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
 /// written only when some layer's roles are in different shards (every other pack stays v3, byte for byte).
 /// v5 = v4 plus `hadamard.txt` beside it: Hadamard-folded experts (hadamard.hpp), written only for such models,
 /// so an engine that cannot rotate the activations refuses the pack instead of running it wrong.
-inline constexpr int kExpertLayoutVersion = 5;
+/// v6 = v5 plus the latent A-only header `(expert_embd N, expert_ff M)`: the routed experts run on the latent
+/// width (N) instead of the hidden one, and the engine applies the D/U projections around them.
+inline constexpr int kExpertLayoutVersion = 6;
 
 }  // namespace strata::kernels::cpu

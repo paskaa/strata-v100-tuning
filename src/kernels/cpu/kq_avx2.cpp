@@ -222,7 +222,57 @@ void dot_rows(int type, const uint8_t* row, int n, const void* const* act, int n
         default: break;
     }
 }
-
+template <int NT>
+void lat_q8_0_q8_1_dot(const block_q8_0* x, int nb, const void* const* act, float* res) {
+    __m256 acc[NT];
+    for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_ps();
+    for (int ib = 0; ib < nb; ++ib) {
+        const float xd = h2f(x[ib].d);
+        const __m256i qx = _mm256_loadu_si256((const __m256i*) x[ib].qs);
+        const __m256i ax = _mm256_sign_epi8(qx, qx);
+        for (int t = 0; t < NT; ++t) {
+            const uint8_t* yb = (const uint8_t*) act[t] + (size_t) ib * 36;   // block_q8_1's stride
+            const float dy = h2f(*(const uint16_t*) (yb + 0));
+            const __m256 d = _mm256_set1_ps(xd * dy);
+            const __m256i qy = _mm256_loadu_si256((const __m256i*) (yb + 4));
+            const __m256i sy = _mm256_sign_epi8(qy, qx);
+            const __m256 q = mul_sum_us8_pairs_float(ax, sy);
+            acc[t] = _mm256_fmadd_ps(d, q, acc[t]);
+        }
+    }
+    for (int t = 0; t < NT; ++t) res[t] = hsum_float_8(acc[t]);
+}
+template <int NT>
+void lat_q4_0_q8_1_dot(const uint8_t* x, int nb, const void* const* act, float* res) {
+    __m256 acc[NT];
+    for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_ps();
+    const __m256i mask = _mm256_set1_epi8(0xF);
+    const __m256i ones = _mm256_set1_epi16(1);
+    for (int ib = 0; ib < nb; ++ib) {
+        const uint8_t* wb = x + (size_t) ib * 18;
+        const float xd = h2f(*(const ggml_half*) wb);
+        // 16 nibble bytes -> 32 PACKED code bytes (maddubs runs on bytes): the file's own
+        // bytes_from_nibbles_32 (ggml's) leaves byte j's low nibble at position j and its high
+        // nibble at position j+16 - exactly block_q4_0's element order.  Centred: code - 8.
+        const __m256i q4bytes = _mm256_and_si256(bytes_from_nibbles_32(wb + 2), mask);
+        const __m256i w = _mm256_sub_epi8(q4bytes, _mm256_set1_epi8(8));   // 32 centred codes, packed
+        const __m256i aw = _mm256_sign_epi8(w, w);                          // |w|, the u8 side of maddubs
+        for (int t = 0; t < NT; ++t) {
+            const uint8_t* yb = (const uint8_t*) act[t] + (size_t) ib * 36;   // block_q8_1's stride
+            const float dy = h2f(*(const ggml_half*) (yb + 0));
+            const __m256 d = _mm256_set1_ps(xd * dy);
+            const __m256i qy = _mm256_loadu_si256((const __m256i*) (yb + 4));  // 32 q8_1 codes, packed
+            // signed x signed byte dot: maddubs(aw, sign(qy, w)) = |w| * (qy flipped where w < 0)
+            // = w * qy, the q8_0_dot trick verbatim (a zero code contributes 0 either way).
+            const __m256i sq = _mm256_sign_epi8(qy, w);
+            __m256i p16 = _mm256_maddubs_epi16(aw, sq);
+            __m256i si = _mm256_madd_epi16(ones, p16);
+            const __m256 q = _mm256_cvtepi32_ps(si);
+            acc[t] = _mm256_fmadd_ps(d, q, acc[t]);
+        }
+    }
+    for (int t = 0; t < NT; ++t) res[t] = hsum_float_8(acc[t]);
+}
 }  // namespace
 
 void bf16_rows_dot_multi(const uint16_t* w, int rows, int cols, const float* x, int nt, float* out) {
@@ -297,5 +347,69 @@ void kq256_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
         }
     }
 }
-
+void lat_quant_q8_1_qs_avx2(const float* x, const float* d_ptr, int8_t* q) {
+    // Probe-validated (probe_qs.cpp, 100k random blocks bit-identical): divide by d (NOT 1/d mul -
+    // the ulp difference moves exact .5 ties), round ties-away-from-zero like roundf (floor(x+0.5)
+    // for x>=0, ceil(x-0.5) = -floor(-x+0.5) for x<0 - vroundps has no away mode), clamp, then
+    // narrow int32->int16->int8 with the per-lane packs semantics (probe3/probe5).
+    const __m256 dv = _mm256_set1_ps(*d_ptr);
+    const __m256 lim = _mm256_set1_ps(127.0f);
+    const __m256 nlim = _mm256_sub_ps(_mm256_setzero_ps(), lim);
+    const __m256 half = _mm256_set1_ps(0.5f);
+    const __m256 zero = _mm256_setzero_ps();
+    for (int j = 0; j < 32; j += 8) {
+        const __m256 v = _mm256_div_ps(_mm256_loadu_ps(x + j), dv);
+        const __m256 fa = _mm256_floor_ps(_mm256_add_ps(v, half));                 // floor(x+0.5)
+        const __m256 tneg = _mm256_sub_ps(zero, _mm256_sub_ps(v, half));           // -x+0.5
+        const __m256 neg = _mm256_sub_ps(zero, _mm256_floor_ps(tneg));             // ceil(x-0.5)
+        const __m256 mask = _mm256_cmp_ps(v, zero, _CMP_GE_OQ);
+        const __m256 rf = _mm256_blendv_ps(neg, fa, mask);
+        const __m256 cl = _mm256_min_ps(_mm256_max_ps(rf, nlim), lim);
+        const __m256i r = _mm256_cvtps_epi32(cl);                       // 8 x int32 in [-127, 127]
+        const __m256i w16 = _mm256_packs_epi32(r, r);                   // per-lane int16: lo=[r0..r3,dup]
+        const __m128i lo16 = _mm256_castsi256_si128(w16);
+        const __m128i hi16 = _mm256_extracti128_si256(w16, 1);          // hi=[r4..r7,dup]
+        const __m128i m16 = _mm_unpacklo_epi64(lo16, hi16);             // [r0..r3, r4..r7] (int16)
+        const __m128i w8 = _mm_packs_epi16(m16, m16);                   // low 64: r0..r7 as int8
+        _mm_storel_epi64((__m128i*) (q + j), w8);                       // q[j..j+7]
+    }
+}
+void lat_q4_0_q8_1_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
+                         float* const* out, int r0, int r1) {
+    // Q4DU: the Q4_0 form of lat_q8_0_q8_1_rows (mode 7's Q4 arm), rows [r0, r1)
+    const int nb = n / 32;
+    for (int t0 = 0; t0 < nt; t0 += 4) {
+        const int m = nt - t0 < 4 ? nt - t0 : 4;
+        for (int r = r0; r < r1; ++r) {
+            const uint8_t* row = w + (size_t) r * row_bytes;
+            float s[4];
+            switch (m) {
+                case 1: lat_q4_0_q8_1_dot<1>(row, nb, act + t0, s); break;
+                case 2: lat_q4_0_q8_1_dot<2>(row, nb, act + t0, s); break;
+                case 3: lat_q4_0_q8_1_dot<3>(row, nb, act + t0, s); break;
+                default: lat_q4_0_q8_1_dot<4>(row, nb, act + t0, s); break;
+            }
+            for (int t = 0; t < m; ++t) out[t0 + t][r] = s[t];
+        }
+    }
+}
+void lat_q8_0_q8_1_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
+                         float* const* out, int r0, int r1) {
+    // edge0 latent MoE's U stage: Q8_0 weight rows x Q8_1 activations (the pool's mode 7), rows [r0, r1)
+    const int nb = n / 32;
+    for (int t0 = 0; t0 < nt; t0 += 4) {
+        const int m = nt - t0 < 4 ? nt - t0 : 4;
+        for (int r = r0; r < r1; ++r) {
+            const block_q8_0* row = (const block_q8_0*) (w + (size_t) r * row_bytes);
+            float s[4];
+            switch (m) {
+                case 1: lat_q8_0_q8_1_dot<1>(row, nb, act + t0, s); break;
+                case 2: lat_q8_0_q8_1_dot<2>(row, nb, act + t0, s); break;
+                case 3: lat_q8_0_q8_1_dot<3>(row, nb, act + t0, s); break;
+                default: lat_q8_0_q8_1_dot<4>(row, nb, act + t0, s); break;
+            }
+            for (int t = 0; t < m; ++t) out[t0 + t][r] = s[t];
+        }
+    }
+}
 }  // namespace strata::kernels::cpu

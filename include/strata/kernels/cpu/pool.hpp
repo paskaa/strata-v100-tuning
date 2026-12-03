@@ -250,6 +250,17 @@ public:
     void run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n,
                                 NativeArithmetic arithmetic = NativeArithmetic::Default);
     static constexpr int kMaxSplitMulti = 96;
+    /// Latent MoE (edge0): one Q8_0 matvec of the CPU share's D or U stage - `w` is nrows rows of row_bytes,
+    /// `act`/`out` are its nt activation rows (Q8_0 blocks, ncols wide) and output rows (nrows floats).
+    struct LatentMatvec {
+        const uint8_t* w = nullptr;
+        size_t row_bytes = 0;
+        int nrows = 0, ncols = 0, nt = 0;
+        const void* const* act = nullptr;
+        float* const* out = nullptr;
+    };
+    /// Latent MoE (edge0): every matvec's rows over the workers (mode 7: kq256_rows type 8); one call, one barrier.
+    void run_latent_rows(LatentMatvec* mv, int n);
     /// run_split_multi's phases, accumulated ms: gate/up rows, the intermediate quantization, down rows.
     double ms_multi_gu = 0, ms_multi_q = 0, ms_multi_down = 0;
     int64_t multi_bytes = 0;
@@ -369,6 +380,8 @@ private:
     const NativeFmt* nfmt_ = nullptr;
     NativeArithmetic narithmetic_ = NativeArithmetic::Default;
     std::vector<SplitBufMulti> split_multi_;
+    LatentMatvec* lmv_ = nullptr;   ///< mode 7: the latent D/U matvecs (edge0)
+    int lmv_n_ = 0;
     // STRATA_NUMA_SPLIT=1 (opt-in, Linux, exactly 2 nodes): in the native row phases (modes 5/6) every expert's rows
     // are cut into one slice per NUMA node (slice k = rows [per*k/2, per*(k+1)/2) of the gate/up or down matrix, the
     // part the resident complement places on node k in step B), and each node's threads claim and count on their own

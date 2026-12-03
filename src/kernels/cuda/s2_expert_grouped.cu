@@ -741,6 +741,16 @@ __global__ void add_hits_kernel(float* __restrict__ parts, const float* __restri
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n_embd; i += gridDim.x * blockDim.x)
         parts[row + i] += hit_out[row + i];
 }
+// knife-0: the assignment form (the latent branch leaves parts' rows untouched, so an add would keep the
+// previous window's values there; the u0 path's semantics are a write).
+__global__ void set_hits_kernel(float* __restrict__ parts, const float* __restrict__ hit_out,
+                                const int32_t* __restrict__ dst, const int32_t* __restrict__ count, int n_embd) {
+    const int h = blockIdx.y;
+    if (h >= *count) return;
+    const size_t row = (size_t) dst[h] * (size_t) n_embd;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n_embd; i += gridDim.x * blockDim.x)
+        parts[row + i] = hit_out[row + i];
+}
 }  // namespace
 
 void moe_hit_select(const int32_t* ids, const int32_t* res_row, int k, int n_expert, int32_t* slot, int32_t* dst,
@@ -1362,6 +1372,14 @@ void moe_hit_add(float* parts, const float* hit_out, const int32_t* dst, const i
     const dim3 grid((unsigned) ((n_embd + 255) / 256 < 8 ? (n_embd + 255) / 256 : 8), (unsigned) cap);
     add_hits_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(parts, hit_out, dst, count, (int) n_embd);
     check("moe_hit_add", stream);
+}
+
+void moe_hit_set(float* parts, const float* hit_out, const int32_t* dst, const int32_t* count, int64_t cap,
+                 int64_t n_embd, void* stream) {
+    if (cap <= 0) return;
+    const dim3 grid((unsigned) ((n_embd + 255) / 256 < 8 ? (n_embd + 255) / 256 : 8), (unsigned) cap);
+    set_hits_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(parts, hit_out, dst, count, (int) n_embd);
+    check("moe_hit_set", stream);
 }
 
 void moe_hit_grouped_s2_cpu_order(const uint8_t* blob_base, const int32_t* slot_index,

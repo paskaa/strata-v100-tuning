@@ -13,6 +13,7 @@
 #include "strata/prefill/warm_policy.hpp"
 #include "strata/prefill/share_rules.hpp"
 #include "strata/core/arch_defaults.hpp"
+#include "strata/core/latent_share.hpp"
 #include <atomic>
 #if defined(__cpp_lib_atomic_wait)
 #define STRATA_ATOMIC_WAIT 1   // #1488: std::atomic::wait / notify_all are a GCC 11 library feature; GCC 10 spins instead
@@ -37,6 +38,8 @@
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
+#include "strata/core/latent_dense.hpp"
+#include "strata/kernels/latent.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/cvec.hpp"
@@ -1198,6 +1201,25 @@ struct Prefill::Impl {
     std::vector<uint8_t> cpu_nact;
     std::vector<kernels::cpu::ActQ> cpu_actq;   // a Q2_0 layer's activations (the pool's Q2_0 kernels read ActQ)
     std::vector<kernels::cpu::ExpertJobMulti> cpu_jobs;
+    // latent A-only (native_experts.txt v6, e.g. Edge0-145B-NVFP4): the routed experts run on the latent width ELL,
+    // not the hidden width H.  Per layer D (Q8_0, [G*ELL, H]) compresses the hidden to G latent rows per token
+    // (xl[t*G + g] = D_g * h[t]); the routed entry (t, e) runs expert e on the q8_1 of xl[t*G + labels[l*E + e]];
+    // U (Q8_0, [G*H, ELL]) decompresses each entry's latent output back to H before the combine, and the shared
+    // expert still runs on the hidden width.  lat_G is the latent group count (labels.bin), lat_fmt the D/U pack's
+    // weight format (8 = Q8_0, 4 = Q4_0).
+    bool latent = false;
+    int lat_H = 0, lat_ELL = 0, lat_I = 0, lat_G = 8, lat_E = 0, lat_fmt = 8;
+    std::shared_ptr<core::LatentDense> lat_dense;   // the D/U matrices (mmap'd)
+    std::vector<int32_t> lat_labels;                // n_layers * E group labels (host)
+    int32_t* lat_labels_d = nullptr;                // device (n_layers * E)
+    uint8_t* lat_d_d = nullptr;                     // device D (all layers, d_bytes each)
+    uint8_t* lat_u_d = nullptr;                     // device U (all layers, u_bytes each)
+    float* lat_xl = nullptr;                        // [T*G, ELL] f32 (D output)
+    uint8_t* lat_xq = nullptr;                      // [T, N] q8_1 (the D stage's activation input)
+    uint8_t* lat_xlq = nullptr;                     // [T*K, ELL] q8_1 (entry-order gathered: MMQ reads xq[entry])
+    float* lat_yl = nullptr;                        // [T*K, ELL] f32 (expert output)
+    uint8_t* lat_ylq = nullptr;                     // [T*K, ELL] q8_1
+    int32_t* lat_tok = nullptr;                     // [T*K] entry -> (token*G + group) row
     // the measured share: running means of the CPU's ms per expert and the GPU's per streamed expert, and the share
     // they balance at (cpu_share_env)
     double cpu_c_ms = 0, cpu_g_ms = 0, cpu_share_now = 0.5;
@@ -1531,6 +1553,9 @@ const MmqPlan& mmq_plan() {
         const char* env = std::getenv("STRATA_PREFILL_MMQ");
         const bool on = mmq::built() && (env == nullptr || std::atoi(env) != 0);
         const int64_t layers = lay.native ? (int64_t) lay.fmt.size() : lay.n_layers;
+        // latent A-only: the routed experts run on the latent width (fmt[0].n_embd != the hidden N), so the MMQ
+        // geometry (and the tile-support tests below) use ELL for the gate/up columns and the down rows.
+        const int64_t ex_n = lay.native && !lay.fmt.empty() && lay.fmt[0].n_embd != (int64_t) N ? lay.fmt[0].n_embd : (int64_t) N;
         p.layer.assign((size_t) std::max<int64_t>(layers, 0), 0);
         p.fo.assign(p.layer.size(), 0);
         p.wmma_only.assign(p.layer.size(), 0);
@@ -1542,15 +1567,15 @@ const MmqPlan& mmq_plan() {
         };
         for (int64_t l = 0; on && l < layers; ++l) {
             const int gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42, dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
-            // #420: a tile on every GPU for these shapes (gate+up: 1280 rows, down: N rows), else the FP16 path
-            if (!mmq::fits(gt, kFF2) || !mmq::fits(dt, N)) {
+            // #420: a tile on every GPU for these shapes (gate+up: 1280 rows, down: the expert's input width), else the FP16 path
+            if (!mmq::fits(gt, kFF2) || !mmq::fits(dt, ex_n)) {
                 // pf_wmma: a format dq_dispatch takes (IQ1_M, an IQ4_NL down) rides the MMQ grouping, computed by the WMMA tiles only
-                if (pf_wmma() && lay.native && (dt == 42 || dt == 20) && strata::kernels::iq_row_bytes(gt, N) > 0) {
+                if (pf_wmma() && lay.native && (dt == 42 || dt == 20) && strata::kernels::iq_row_bytes(gt, ex_n) > 0) {
                     p.layer[(size_t) l] = 1;
                     p.wmma_only[(size_t) l] = 1;
                     p.any = true;
-                    p.gu_max = std::max(p.gu_max, mmq::matrix_bytes(gt, kFF2, N));
-                    p.d_max = std::max(p.d_max, mmq::matrix_bytes(dt, N, kFF));
+                    p.gu_max = std::max(p.gu_max, mmq::matrix_bytes(gt, kFF2, ex_n));
+                    p.d_max = std::max(p.d_max, mmq::matrix_bytes(dt, ex_n, kFF));
                     mf_note("mmq-grouping, FP16 WMMA tiles", "MMQ has no tile for these formats; STRATA_PF_WMMA=1 computes them on FP16 tensor cores", gt, dt);
                     continue;
                 }
@@ -1567,8 +1592,8 @@ const MmqPlan& mmq_plan() {
             }
             p.layer[(size_t) l] = 1;
             p.any = true;
-            p.gu_max = std::max(p.gu_max, mmq::matrix_bytes(gt, kFF2, N));
-            p.d_max = std::max(p.d_max, mmq::matrix_bytes(dt, N, kFF));
+            p.gu_max = std::max(p.gu_max, mmq::matrix_bytes(gt, kFF2, ex_n));
+            p.d_max = std::max(p.d_max, mmq::matrix_bytes(dt, ex_n, kFF));
             mf_note("mmq", "an MMQ tile exists for both products on every visible GPU", gt, dt);
         }
         if (mf) {
@@ -1597,10 +1622,10 @@ const MmqPlan& mmq_plan() {
                 if (!p.layer[(size_t) l]) continue;
                 const auto& f = lay.fmt[(size_t) l];
                 const int gt = f.gu_type, dt = f.d_type;
-                if (!mmq::tab_fits(gt, kFF2) || !mmq::tab_fits(dt, N)) continue;
-                if (mmq::overread_bytes(gt, N) != 0 || mmq::overread_bytes(dt, kFF) > mmq::kSlotGuard) continue;
-                if (f.up_off != mmq::matrix_bytes(gt, kFF2, N) / 2 || f.down_off != 2 * f.up_off) continue;
-                if (mmq::matrix_bytes(dt, N, kFF) != f.bytes - f.down_off) continue;
+                if (!mmq::tab_fits(gt, kFF2) || !mmq::tab_fits(dt, ex_n)) continue;
+                if (mmq::overread_bytes(gt, ex_n) != 0 || mmq::overread_bytes(dt, kFF) > mmq::kSlotGuard) continue;
+                if (f.up_off != mmq::matrix_bytes(gt, kFF2, ex_n) / 2 || f.down_off != 2 * f.up_off) continue;
+                if (mmq::matrix_bytes(dt, ex_n, kFF) != f.bytes - f.down_off) continue;
                 p.direct[(size_t) l] = 1;
                 p.d_over[(size_t) l] = (uint32_t) mmq::overread_bytes(dt, kFF);
                 ++nd;
@@ -1617,7 +1642,7 @@ const MmqPlan& mmq_plan() {
             for (int64_t l = 0; l < layers; ++l) {
                 if (!p.layer[(size_t) l]) continue;
                 const int gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42, dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
-                p.group_sort[(size_t) l] = mmq::whole_tiles(gt, kFF2, MMQ_GROUP) && mmq::whole_tiles(dt, N, MMQ_GROUP);
+                p.group_sort[(size_t) l] = mmq::whole_tiles(gt, kFF2, MMQ_GROUP) && mmq::whole_tiles(dt, ex_n, MMQ_GROUP);
                 ns += p.group_sort[(size_t) l];
             }
             std::fprintf(stderr, "strata: prompt MMQ sorts the full expert groups (STRATA_MMQ_GROUP_SORT=1): %lld of %lld "
@@ -1708,6 +1733,16 @@ MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused) {
             std::max(mmq::q8_bytes((int64_t) (ts * K), N), fused::act_bytes((int64_t) T, N)),
             mmq::q8_bytes((int64_t) (ts * K), kFF)};
 }
+// latent A-only (native_experts.txt v6, e.g. Edge0-145B-NVFP4): the routed experts run on the latent width
+// ELL = fmt[0].n_embd != N, and the engine applies the D/U projections around them (the same test as `init`'s
+// m.latent).  `ell`, when non-null, receives ELL.  The layout is global, so the static bytes_needed_impl can
+// count the latent MoE buffers without an Impl.
+bool latent_layout(int64_t* ell = nullptr) {
+    const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
+    const bool on = lay.native && !lay.fmt.empty() && lay.fmt[0].n_embd != (int64_t) N;
+    if (on && ell) *ell = lay.fmt[0].n_embd;
+    return on;
+}
 uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused) {
     const MmqPlan& mp = mmq_plan();
     const MoeBufs mb = moe_bufs(T, n_expert, fused);
@@ -1728,6 +1763,17 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused) {
         // APR: the rotated copy of `mixed` for the MMQ path (carve's m.Xr) - it must be counted here too, or the MoE
         // set outgrows the region `carve` sizes from this, and `init` fails with "do not fit" at any chunk
         if (strata::kernels::cpu::hadamard_spec().any()) a.take<float>(T * N, ok);
+    }
+    // latent A-only: the chunk-major path's latent MoE buffers (carve's m.lat_*), the same per-token bytes as
+    // lm_prepare's dev_bytes.  Counted here, they ride in the same `region` (the MoE half), or `carve`'s c.take
+    // overruns the region and the chunk fails with "do not fit".
+    if (int64_t ell = 0; latent_layout(&ell)) {
+        a.take<float>(T * 8 * ell, ok);               // m.lat_xl   [T*G, ELL] f32 (D output)
+        a.take<uint8_t>(T * (N / 32 * 36), ok);       // m.lat_xq   [T, N] q8_1 (D input)
+        a.take<uint8_t>(T * K * (ell / 32 * 36), ok); // m.lat_xlq  [T*K, ELL] q8_1
+        a.take<float>(T * K * ell, ok);               // m.lat_yl   [T*K, ELL] f32
+        a.take<uint8_t>(T * K * (ell / 32 * 36), ok); // m.lat_ylq  [T*K, ELL] q8_1
+        a.take<int32_t>(T * K, ok);                   // m.lat_tok  [T*K]
     }
     return a.used;
 }
@@ -1823,12 +1869,70 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     {   // a native pack's experts: this path's expert buffers and products (and so their Hadamard rotations) are
         // N wide in and 640 wide in the middle; the sign vectors are looked up at the layout's own widths
         const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
-        for (size_t l = 0; lay.native && l < lay.fmt.size(); ++l)
-            if (lay.fmt[l].n_embd != N || lay.fmt[l].n_ff != kFF) {
-                err = "prefill: layer " + std::to_string(l) + "'s experts are " + std::to_string(lay.fmt[l].n_embd) +
-                      " x " + std::to_string(lay.fmt[l].n_ff) + ", not the artifact's 2560 x 640";
+        // latent A-only (native_experts.txt v6, e.g. Edge0-145B-NVFP4): the routed experts run on the latent width
+        // ELL (fmt[0].n_embd != N), and the engine applies the D/U projections around them.  The shared expert and
+        // the attention stay N wide; only the routed experts and their activations are ELL wide.
+        m.latent = lay.native && !lay.fmt.empty() && lay.fmt[0].n_embd != (int64_t) N;
+        if (m.latent) {
+            m.lat_H = (int64_t) N;
+            m.lat_ELL = (int) lay.fmt[0].n_embd;
+            m.lat_I = (int) lay.fmt[0].n_ff;
+            m.lat_G = 8;
+            m.lat_E = (int) lay.n_expert;
+            for (size_t l = 1; l < lay.fmt.size(); ++l)
+                if (lay.fmt[l].n_embd != m.lat_ELL || lay.fmt[l].n_ff != m.lat_I) {
+                    err = "prefill latent: layer " + std::to_string(l) + "'s experts differ from layer 0's";
+                    return false;
+                }
+            const char* dense = std::getenv("STRATA_LATENT_DENSE");
+            if (dense == nullptr || dense[0] == 0) {
+                err = "prefill latent: the latent layout needs STRATA_LATENT_DENSE=<latent_dense_q8.bin>";
                 return false;
             }
+            m.lat_dense = std::make_shared<core::LatentDense>();
+            if (!m.lat_dense->open(dense, g.n_layers, m.lat_G, m.lat_H, m.lat_ELL, err)) {
+                err = "prefill latent dense: " + err;
+                return false;
+            }
+            m.lat_fmt = m.lat_dense->fmt();   // Q4DU: every D/U call below derives from it
+            const char* apack = std::getenv("STRATA_LATENT_A");
+            if (apack == nullptr || apack[0] == 0) {
+                err = "prefill latent: the latent layout needs STRATA_LATENT_A=<experts.bin>";
+                return false;
+            }
+            std::string lp = apack;
+            const size_t slash = lp.find_last_of('/');
+            lp = slash == std::string::npos ? std::string("labels.bin") : lp.substr(0, slash + 1) + "labels.bin";
+            m.lat_labels.assign((size_t) g.n_layers * (size_t) g.n_expert, 0);
+            {
+                std::FILE* lf = std::fopen(lp.c_str(), "rb");
+                if (lf == nullptr) { err = "prefill latent: " + lp + " missing"; return false; }
+                const size_t got = std::fread(m.lat_labels.data(), sizeof(int32_t), m.lat_labels.size(), lf);
+                std::fclose(lf);
+                if (got != m.lat_labels.size()) { err = "prefill latent: " + lp + " is too small"; return false; }
+            }
+            // the D/U pair is already up on the device: LatentTab uploaded it once into the session globals
+            // (verify.cpp's windows share the same pair), so this arm reuses that copy instead of allocating a
+            // second one (a second D/U would not fit beside the expert cache on a two-card peer layout).
+            const size_t db = m.lat_dense->d_bytes(), ub = m.lat_dense->u_bytes();
+            m.lat_d_d = strata::core::latent_shared_d();
+            m.lat_u_d = strata::core::latent_shared_u();
+            if (m.lat_d_d == nullptr || m.lat_u_d == nullptr ||
+                cudaMalloc((void**) &m.lat_labels_d, m.lat_labels.size() * sizeof(int32_t)) != cudaSuccess) {
+                err = "prefill latent: the D/U/label buffers";
+                return false;
+            }
+            cudaMemcpy(m.lat_labels_d, m.lat_labels.data(), m.lat_labels.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+            std::fprintf(stderr, "strata prefill: latent A-only: ELL %d, groups %d, D/U %.2f GiB up on this device\n",
+                         m.lat_ELL, m.lat_G, (double) (db + ub) * g.n_layers / (1 << 30));
+        } else {
+            for (size_t l = 0; lay.native && l < lay.fmt.size(); ++l)
+                if (lay.fmt[l].n_embd != N || lay.fmt[l].n_ff != kFF) {
+                    err = "prefill: layer " + std::to_string(l) + "'s experts are " + std::to_string(lay.fmt[l].n_embd) +
+                          " x " + std::to_string(lay.fmt[l].n_ff) + ", not the artifact's 2560 x 640";
+                    return false;
+                }
+        }
         // APR: the sign vectors on this device, once (hadamard_device_signs takes a mutex and, the first time per
         // device, cudaMallocs its copy): run_impl reads m.had_sx / m.had_sh
         m.had_sx.assign(lay.native ? lay.fmt.size() : 0, nullptr);
@@ -2115,6 +2219,14 @@ bool Prefill::carve(size_t T, void* alloc) {
             m.row_sd = c.take<float>(T * K, ok);
             // APR: the rotated expert input (only for Hadamard-folded packs)
             m.Xr = strata::kernels::cpu::hadamard_spec().any() ? c.take<float>(T * N, ok) : nullptr;
+        }
+        if (m.latent) {   // latent A-only: the chunk-major path's latent MoE buffers (lm_prepare's set, from the region)
+            m.lat_xl = c.take<float>(T * m.lat_G * m.lat_ELL, ok);           // [T*G, ELL] f32 (D output)
+            m.lat_xq = c.take<uint8_t>(T * (N / 32 * 36), ok);               // [T, N] q8_1 (D input)
+            m.lat_xlq = c.take<uint8_t>(T * K * (m.lat_ELL / 32 * 36), ok);  // [T*K, ELL] q8_1
+            m.lat_yl = c.take<float>(T * K * m.lat_ELL, ok);                 // [T*K, ELL] f32 (expert output)
+            m.lat_ylq = c.take<uint8_t>(T * K * (m.lat_ELL / 32 * 36), ok);  // [T*K, ELL] q8_1
+            m.lat_tok = c.take<int32_t>(T * K, ok);                          // [T*K] entry -> latent row
         }
         if (hcr) {   // STRATA_PF_HC_REGION: the hyper-connection read's set, from the region's start like the others
             Alloc h;
@@ -4743,11 +4855,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     const bool no_peer = !core::peer_portable();
                     const bool fused_only = mmq_plan().any && mmq_plan().fo[(size_t) l];
                     const bool fused_nat = (use_mmq || fused_only) && stream_all && no_peer && lay.native && !had_gu && !had_d &&
-                                           fused::native_supported(mmq_gt, mmq_dt);
+                                           !m.latent && fused::native_supported(mmq_gt, mmq_dt);
                     const bool fused_l = (use_mmq && stream_all && no_peer && !lay.native && fused::enabled()) || fused_nat;
                     bool dm16_used = false;   // STRATA_PF_DM16: this layer's down rows are FP16 (fused::dm_f16_used() after the experts)
                     if (m.group_cap > 0 && (fused_l || !use_mmq)) {   // GU / H / Hq are one group's size
                         err = "prefill: STRATA_PF_GROUP_SCRATCH needs MMQ on every layer (a layer took the fused or FP16 path)";
+                        return false;
+                    }
+                    if (m.latent && m.group_cap > 0) {
+                        err = "prefill: STRATA_PF_GROUP_SCRATCH is not supported with a latent A-only pack";
                         return false;
                     }
                     // #583 / #954: the fused layout's GU/H/Xq hold the grouping tables and the int8 rows, sized for
@@ -4874,7 +4990,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             return false;
                         }
                         bool cpu_maybe = pool_hold.held && !stream_all && m.src != nullptr && !m.cpu_dead &&
-                                         lay.native && (!m.pp || pf_peer_cpu()) && !lay.fmt.empty();
+                                         lay.native && !m.latent && (!m.pp || pf_peer_cpu()) && !lay.fmt.empty();
                         // The share's two pinned buffers are small (~50 MB) but are had mid-request, when the host may have
                         // nothing left (0.1.41 report: tight RAM, chats failing).  A buffer that cannot be had ends the share
                         // for this engine - the GPU takes every expert, as with STRATA_PREFILL_CPU_SHARE=0 - instead of
@@ -5216,15 +5332,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             });
                         }
                         // pf_wmma: this layer's groups on the FP16 tensor-core tiles (single GPU, native pack, Q2_0 / IQ4_NL down)
-                        const bool wmma_l = use_mmq && pf_wmma() && !fused_l && on_peer.empty() && lay.native &&
+                        const bool wmma_l = use_mmq && pf_wmma() && !fused_l && on_peer.empty() && lay.native && !m.latent &&
                                             (mmq_dt == 42 || mmq_dt == 20) && !lay.fmt[(size_t) l].tail_off &&
                                             strata::kernels::iq_row_bytes(mmq_gt, N) > 0;
                         if (use_mmq && mmq_plan().wmma_only[(size_t) l] && !wmma_l) {
                             err = "prefill: an IQ1_M layer in the MMQ grouping needs the WMMA tiles, which this chunk cannot take";
                             return false;
                         }
-                        const size_t mmq_gub = use_mmq ? mmq::matrix_bytes(mmq_gt, kFF2, N) : 0;
-                        const size_t mmq_db = use_mmq ? mmq::matrix_bytes(mmq_dt, N, kFF) : 0;
+                        // latent A-only: the routed experts' matrices are the latent geometry (gate/up [2*n_ff, ELL],
+                        // down [ELL, n_ff]), not the hidden N.
+                        const int64_t ex_n = m.latent ? (int64_t) m.lat_ELL : (int64_t) N;
+                        const size_t mmq_gub = use_mmq ? mmq::matrix_bytes(mmq_gt, kFF2, ex_n) : 0;
+                        const size_t mmq_db = use_mmq ? mmq::matrix_bytes(mmq_dt, ex_n, kFF) : 0;
                         bool ws_layer = false;   // STRATA_MMQ_WS: this layer's products weight-stationary (below)
                         ws::Layer wl;
                         pt.mark(kPfGather, cs);
@@ -5303,7 +5422,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             static const bool ws_dbg = std::getenv("STRATA_DBG_NAN") != nullptr;
                             const double ws_u = n > 0 ? (double) rows_local / (double) n : 0.0;
                             if (ws::mode() != 0 && m.xoff_dev != nullptr && m.ws_chunks != nullptr && n > 0 && !ws_dbg &&
-                                lay.native && m.cache != nullptr && m.host_res != nullptr && !wmma_l &&
+                                lay.native && m.cache != nullptr && m.host_res != nullptr && !wmma_l && !m.latent &&
                                 !mmq_plan().direct[(size_t) l] && lay.fmt[(size_t) l].up_off == mmq_gub / 2 &&
                                 order_peer.empty() && rows_cpu == 0 && rows_local == T * K && !m.fused_bufs && m.group_cap == 0 &&
                                 (!stream_all || seq_start[(size_t) l] == seq_start[(size_t) l + 1]) && !had_gu && !had_d &&
@@ -5753,7 +5872,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // STRATA_MMQ_DIRECT=1: a resident expert with guard room in its slot is not gathered - the
                         // group's pointer tables give MMQ each expert's own address (group position q), the others are
                         // gathered at compact positions c = 0..ns-1 of the group buffers, as before (same bytes)
-                        const bool direct = use_mmq && lay.native && m.cache && mmq_plan().direct[(size_t) l] && !wmma_l;
+                        const bool direct = use_mmq && lay.native && m.cache && mmq_plan().direct[(size_t) l] && !wmma_l && !m.latent;
                         mmq::WeightTab tgu, td;
                         mmq::GuardTab gd;
                         int ns = 0;
@@ -5799,6 +5918,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // a ring slot or the peer's), which STRATA_MMQ_DIRECT reads in place
                         auto compute = [&](size_t j, const uint8_t* blob_dev, int slot, int32_t cslot) -> bool {
                             const int32_t e = order[j];
+                            // latent A-only: the routed experts run on the latent width - gate/up takes the entry-order
+                            // gathered latent activations (lat_xlq, ELL wide) and the down writes the latent outputs
+                            // (lat_yl, ELL wide), decompressed to the hidden by latent_u_grouped after the layer.
+                            const int64_t a_cols = m.latent ? (int64_t) m.lat_ELL : (int64_t) N;
+                            const void* a_xq = m.latent ? (const void*) m.lat_xlq : (const void*) m.Xq;
+                            float* a_dst = m.latent ? m.lat_yl : m.Dm;
 #if STRATA_EXPERT_NIBBLE_BUILT
                             if (nib_l.on && (!use_mmq || direct || wmma_l || cslot < 0 || !lay.native ||
                                              mmq_gub != (size_t) core::nibble::kRows * nib_l.raw_gu_row ||
@@ -5958,8 +6083,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                     ns ? m.grp_d + (size_t) ns * mmq_db : nullptr, MMQ_TAIL, m.cs);
                                 }
                                 mmq::Product gu;
-                                gu.w = m.grp_gu; gu.type = mmq_gt; gu.w_rows = kFF2; gu.w_cols = N; gu.expert_bytes = mmq_gub;
-                                gu.n = ngx; gu.xq = m.Xq; gu.bounds = m.bounds_dev + j0; gu.ids = m.ids_identity;
+                                gu.w = m.grp_gu; gu.type = mmq_gt; gu.w_rows = kFF2; gu.w_cols = a_cols; gu.expert_bytes = mmq_gub;
+                                gu.n = ngx; gu.xq = a_xq; gu.bounds = m.bounds_dev + j0; gu.ids = m.ids_identity;
                                 gu.total_rows = T * K; gu.max_rows = maxr; gu.dst = m.GU; gu.ld_dst = kFF2;
                                 gu.y_scale = mmq::fp4_activations(mmq_gt) ? m.Xscale : nullptr;
                                 if (direct) gu.tab = &tgu;
@@ -5974,10 +6099,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 pt.mark(kPfGemmD, cs);
                                 mmq::quantize(m.H + r0 * kFF, nullptr, m.Hq, mmq_dt, kFF, kFF, nr, m.cs, m.Hscale);
                                 mmq::Product dn;
-                                dn.w = m.grp_d; dn.type = mmq_dt; dn.w_rows = N; dn.w_cols = kFF; dn.expert_bytes = mmq_db;
+                                dn.w = m.grp_d; dn.type = mmq_dt; dn.w_rows = a_cols; dn.w_cols = kFF; dn.expert_bytes = mmq_db;
                                 dn.n = ngx; dn.xq = m.Hq; dn.bounds = m.bounds_dev + n + 1 + g * (MMQ_GROUP + 1);
-                                dn.ids = m.ids_identity; dn.total_rows = nr; dn.max_rows = maxr; dn.dst = m.Dm + r0 * N;
-                                dn.ld_dst = N;
+                                dn.ids = m.ids_identity; dn.total_rows = nr; dn.max_rows = maxr; dn.dst = a_dst + r0 * a_cols;
+                                dn.ld_dst = a_cols;
                                 dn.y_scale = mmq::fp4_activations(mmq_dt) ? m.Hscale : nullptr;
                                 if (direct) dn.tab = &td;
                                 m.mmq_ctx->run(dn, m.cs);
@@ -6021,6 +6146,22 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             m.gemm.f16(m.Hh + o0 * kFF, m.dq_d[q], m.Dm + o0 * N, ne, N, kFF);
                             return true;
                         };
+                        // latent A-only: compress this layer's hidden to the routed entries' latent activations (once
+                        // per layer; the expert walk reads them as the gate/up input).  D (Q8_0, [G*ELL, N]) is applied
+                        // per token (the q8_1 hidden times D -> xl, [T, G*ELL] f32, flat = (token,group)-ordered
+                        // [T*G, ELL]), then the (token,group) rows are gathered to the routed entries' order - MMQ
+                        // reads xq[entry], so tok[j] = (j/K)*G + labels[ids[j]] - and quantized to q8_1 in the same
+                        // launch (the D4 layout the gate/up product and the down product both expect).
+                        if (m.latent) {
+                            const int64_t ELL = m.lat_ELL, LG = m.lat_G;
+                            strata::kernels::quantize_q8_1_rows(xsrc, T, (int64_t) N, m.lat_xq, m.cs);
+                            strata::kernels::iq_mmvq(strata::kernels::lat_dense_fmt_to_type(m.lat_fmt),
+                                                     m.lat_d_d + (size_t) l * m.lat_dense->d_bytes(), m.lat_xq, m.lat_xl,
+                                                     (int) N, (int) (LG * ELL), (int) T, m.cs);
+                            strata::kernels::latent_tok_build(m.lat_tok, m.ids, m.lat_labels_d + (size_t) l * m.lat_E,
+                                                              m.lat_E, m.lat_G, (int) K, T * K, m.cs);
+                            mmq::quantize(m.lat_xl, m.lat_tok, m.lat_xlq, /*GGML_TYPE_Q8_0=*/8, ELL, ELL, T * K, m.cs, nullptr);
+                        }
                         if (ws_layer) {
                             // STRATA_MMQ_WS: the layer's gate/up in one launch, H of all its rows in one pass, its down
                             // in one launch (no expert of the layer is staged or streamed: nothing to wait for or give
@@ -6103,6 +6244,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                             release_to(m.g->n_expert);
                         }
+                    }
+                    // latent A-only: decompress each routed entry's expert output (lat_yl, ELL wide) back to the
+                    // hidden width with the entry's U[labels[expert]] slice, into Dm's rows (per entry; the combine
+                    // then sums the K entries per token).  ids = the per-entry expert id (m.ids), labels this layer's.
+                    // lat_ylq is the STANDARD q8_1 layout (36 B per 32 values): latent_u_grouped reads {half d; half s;
+                    // int8 qs[32]}, not the MMQ block (whose four scales are hoisted).
+                    if (m.latent) {
+                        const int64_t ELL = m.lat_ELL;
+                        strata::kernels::quantize_q8_1_rows(m.lat_yl, T * K, ELL, m.lat_ylq, m.cs);
+                        strata::kernels::latent_u_grouped(m.lat_u_d + (size_t) l * m.lat_dense->u_bytes(), m.lat_ylq,
+                                                          m.ids, m.lat_labels_d + (size_t) l * m.lat_E, m.lat_E,
+                                                          T * K, (int) ELL, (int) N, m.Dm, m.cs, m.lat_fmt);
                     }
                     pt.mark(kPfCombine, cs);
                     if (cpu_fut.valid()) {   // set_cpu_pool: the CPU's rows into Dm's tail, row_sd 1 (s_down is in them)
@@ -6687,7 +6840,13 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     }
     const int64_t G = m.T * K;
     const auto dev_bytes = [&](int64_t s, bool r_dev) {
-        const uint64_t per = (uint64_t) (2 * N + HC + 2 * K) * 4 + (uint64_t) N * 2 + (r_dev ? (uint64_t) D * 4 : 0);
+        uint64_t per = (uint64_t) (2 * N + HC + 2 * K) * 4 + (uint64_t) N * 2 + (r_dev ? (uint64_t) D * 4 : 0);
+        // latent A-only: the D stage's q8_1 hidden (T rows), the routed entries' latent activations (xl f32, T*G rows;
+        // xlq the entry-order q8_1, T*K rows) and the expert outputs (yl / ylq) and the entry -> latent-row map
+        // (tok), per token (T*G latent rows, T*K routed entries).
+        if (m.latent)
+            per += (uint64_t) (m.lat_G * m.lat_ELL * 4 + m.lat_G * (m.lat_ELL / 32 * 36) + (N / 32 * 36) + K * m.lat_ELL * 4 +
+                               K * (m.lat_ELL / 32 * 36) + K * 4);
         return (uint64_t) s * per + (uint64_t) lm_table_ints(s * K, G) * 4 + 4096 +
                (r_dev ? 0 : (uint64_t) m.T * D * 4 + 256);
     };
@@ -6754,6 +6913,15 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     lb.tab = (int32_t*) carve_b(tab * 4);
     lb.tab_n = tab;
     lb.R2 = r_dev ? nullptr : (float*) carve_b((size_t) m.T * D * 4);
+    if (m.latent) {   // the latent MoE's per-token latent rows and the routed entries' latent outputs (same carve)
+        const int64_t ELL = m.lat_ELL, LG = m.lat_G;
+        m.lat_xl = (float*) carve_b((size_t) s_use * LG * ELL * 4);          // D output, latent-row order (T*G)
+        m.lat_xq = (uint8_t*) carve_b((size_t) s_use * (N / 32 * 36));        // D input, the q8_1 hidden (T)
+        m.lat_xlq = (uint8_t*) carve_b((size_t) s_use * K * (ELL / 32 * 36)); // entry-order gathered q8_1 (T*K)
+        m.lat_yl = (float*) carve_b((size_t) s_use * K * ELL * 4);
+        m.lat_ylq = (uint8_t*) carve_b((size_t) s_use * K * (ELL / 32 * 36));
+        m.lat_tok = (int32_t*) carve_b((size_t) s_use * K * 4);
+    }
     for (int b = 0; b < 2; ++b)
         for (cudaEvent_t* e : {&lb.ev_in[b], &lb.ev_done[b], &lb.ev_out[b]})
             if (*e == nullptr && cudaEventCreateWithFlags(e, cudaEventDisableTiming) != cudaSuccess) {

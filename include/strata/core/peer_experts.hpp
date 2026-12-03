@@ -68,6 +68,16 @@ public:
     /// Waits for the launched share and writes its rows into `out` (row i = entry i, n_embd floats).
     bool finish(float* out, std::string& err);
 
+    /// latent MoE (edge0): bind the latent metadata and allocate the per-launch latent buffers; call once after
+    /// open() and before any launch_latent.  No U table here: the peer runs A-only and packs q8_1 hq rows.
+    void bind_latent(const int32_t* host_labels, int64_t E, int64_t ELL, int64_t I, int64_t Hh, int64_t G);
+    /// latent MoE: the peer's A-only share of one layer.  xl: the D rows (f32, token*G + label, mapped host),
+    /// xlseq: the D stage's doorbell (waited for); `out`: pinned host rows - the peer packs q8_1 hq rows into
+    /// out[entry] (xlq_row per entry) for the primary's U stage (STRATA_LATENT_U_GPU must be on).
+    bool launch_latent(int64_t layer, const float* xl, const uint32_t* xlseq, const int32_t* ids,
+                       int64_t n_tok, int64_t k, int32_t* kind, std::string& err, float* out = nullptr);
+    bool latent() const { return latent_; }
+
     /// Adaptive tier: swap up to `max_swaps` experts routed at least twice that neither the primary (`res0`, slot
     /// or -1) nor the peer holds into the peer's least-used slots.  Copies run on the peer's refill stream; a
     /// swapped-in expert becomes resident at `apply_pending`.  Call only between verify windows.
@@ -128,6 +138,13 @@ private:
     std::vector<int32_t> row_of_;                     ///< compact row -> original entry
     int64_t launched_rows_ = 0;
     bool launched_direct_ = false;
+    // latent MoE (edge0): per-launch buffers + the group labels of the host (layer-major, (n_layers * E) int32)
+    bool latent_ = false;
+    float* d_xl_ = nullptr;   float* d_xlq_ = nullptr;   // the D rows and their q8_1 image (token*G + label)
+    float* d_yl_ = nullptr;   float* d_uq_ = nullptr;    // the A output and its q8_1 image
+    bool launched_hq_ = false;                           // finish copies q8_1 byte rows instead of f32
+    const int32_t* host_labels_ = nullptr;
+    int64_t lat_ELL_ = 0, lat_I_ = 0, lat_E_ = 0, lat_G_ = 0, lat_H_ = 0;
 };
 
 }  // namespace strata::core

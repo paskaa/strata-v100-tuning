@@ -5477,6 +5477,50 @@ const float* hadamard_device_signs(const float* host, int width) {
     return d;
 }
 
+// Q3_K shared column scales: x = diag(1/s) x row-wise, the ONE multiply every expert-activation consumer sees
+// (hadamard_rows above is the structural template: one row per gridDim.y, width split over gridDim.x, the
+// kHadamardMaxRows slices keep gridDim.y <= 65535).
+__global__ void lat_colscale_rows_kernel(float* __restrict__ x, int width, const float* __restrict__ inv) {
+    const int c = (int) blockIdx.x * blockDim.x + threadIdx.x;   // one column per lane, one row per blockIdx.y
+    if (c < width) x[(int64_t) blockIdx.y * width + c] *= inv[c];
+}
+
+void lat_colscale_rows(float* x, int64_t rows, int width, const float* inv, void* stream) {
+    if (rows <= 0 || inv == nullptr) return;
+    const int block = 128;
+    for (int64_t r0 = 0; r0 < rows; r0 += kHadamardMaxRows) {   // gridDim.y <= 65535, as in hadamard_rows
+        const int64_t n = std::min<int64_t>(kHadamardMaxRows, rows - r0);
+        lat_colscale_rows_kernel<<<dim3((unsigned) ((width + block - 1) / block), (unsigned) n), block, 0,
+                                   (cudaStream_t) stream>>>(x + r0 * width, width, inv);
+    }
+    check("lat_colscale_rows");
+}
+
+const float* lat_gu_colscale_dev(int layer, int width) {
+    int stored = 0;
+    const float* host = lat_gu_colscale_host(layer, &stored);
+    if (host == nullptr || width <= 0) return nullptr;
+    if (stored != width) {   // the manifest's n_embd is the truth; a mismatched caller would read OOB host memory
+        std::fprintf(stderr, "lat_gu_colscale_dev: layer %d stores %d values, the caller wants width %d\n",
+                     layer, stored, width);
+        return nullptr;
+    }
+    static std::mutex mu;
+    static std::map<std::tuple<int, int, const float*>, float*> table;   // (device, layer, host vector)
+    int dev = 0;
+    cudaGetDevice(&dev);
+    std::lock_guard<std::mutex> lock(mu);
+    float*& d = table[std::make_tuple(dev, layer, host)];
+    if (d == nullptr) {
+        if (cudaMalloc((void**) &d, (size_t) width * sizeof(float)) != cudaSuccess ||
+            cudaMemcpy(d, host, (size_t) width * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+            std::fprintf(stderr, "lat_gu_colscale_dev: %s\n", cudaGetErrorString(cudaGetLastError()));
+            std::exit(1);
+        }
+    }
+    return d;
+}
+
 bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) noexcept {
     const int qg = gu_qk(gu_type), qd = d_qk(d_type);
     // a type without row bytes would make every row (and the up/down offsets) 0: refused, not run wrong

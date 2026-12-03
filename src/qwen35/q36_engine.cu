@@ -30,6 +30,7 @@
 #include "q36_kernels.cuh"
 #if defined(STRATA_Q36_CPU_POOL)
 #include "strata/kernels/cpu/native_expert.hpp"
+#include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 #endif
 
@@ -2970,7 +2971,13 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
         H.score.assign((size_t) ne, 0.0);
         CK(cudaMalloc(&H.slot_of_d, (size_t) ne * 4));
         CK(cudaMemcpy(H.slot_of_d, H.slot_of.data(), (size_t) ne * 4, cudaMemcpyHostToDevice));
-        if (!C::native_fmt(L.L.gu_type, L.L.d_type, g.n_embd, g.n_ff, H.fmt, err)) return false;
+        // A v6 latent A-only pack declares the routed experts' widths; a plain pack keeps the hidden width.  The CPU
+        // layout (expert_layout_load) already used them; the GPU copy must agree or the "CPU and GPU differ" check
+        // below is a false alarm.
+        const auto& lay = C::expert_layout();
+        const int64_t e_embd = lay.expert_embd ? lay.expert_embd : g.n_embd;
+        const int64_t e_ff = lay.expert_ff ? lay.expert_ff : g.n_ff;
+        if (!C::native_fmt(L.L.gu_type, L.L.d_type, e_embd, e_ff, H.fmt, err)) return false;
         if (H.fmt.up_off != L.L.up_off || H.fmt.down_off != L.L.down_off || H.fmt.bytes != L.L.bytes) {
             err = "the CPU and GPU expert layouts differ";
             return false;

@@ -146,6 +146,9 @@ bool doorbell_wait_payload(const uint32_t* h_seq, const float* h_x, int64_t n, c
 /// Plan v0.3 P3: copy `n` int32 from mapped pinned host memory into device memory with a kernel (the QSA
 /// per-token step and positions), instead of a host-to-device memcpy node in the middle of a layer.
 void copy_i32_from_mapped(int32_t* dst, const int32_t* src, int64_t n, void* stream);
+/// knife-0: copy `bytes` from mapped host memory to device memory with a KERNEL (no host CUDA call in a verify
+/// window - the host-issued cudaMemcpyAsync there is the issue #31 deadlock).  16-byte words when both sides allow.
+void copy_bytes_from_mapped(void* dst, const void* src, int64_t bytes, void* stream);
 /// Up to 8 copies from mapped host memory in one launch: `words` 4-byte words each (16 bytes a load where both
 /// ends are 16-byte aligned and the count a multiple of 4).  Graph-capturable.
 struct MappedCopy {

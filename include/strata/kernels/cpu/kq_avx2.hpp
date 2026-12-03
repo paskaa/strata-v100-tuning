@@ -22,4 +22,16 @@ void bf16_rows_dot(const uint16_t* w, int rows, int cols, const float* x, float*
 /// The same for `nt` <= 8 tokens (x: nt rows of cols, cols % 8 == 0), out[t * rows + r].
 void bf16_rows_dot_multi(const uint16_t* w, int rows, int cols, const float* x, int nt, float* out);
 
+
+/// edge0 latent: the qs loop of the q8_1 quant (per 32 values: amax/sum stay CALLER-side scalar,
+/// this does only the roundf/clamp/store part with AVX2 - _mm256_cvtps_epi32 is round-to-nearest-
+/// even, roundf's mode, so every byte matches the scalar loop bit for bit).
+void lat_quant_q8_1_qs_avx2(const float* x, const float* d_ptr, int8_t* q);
+/// edge0 latent MoE: out[t][r] = w_r . act[t], w is Q8_0 rows (row_bytes), act is Q8_1 rows of n values.
+void lat_q8_0_q8_1_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
+                         float* const* out, int r0, int r1);
+/// Q4DU: the same with Q4_0 weight rows (18 B/block: {f16 d; uint8 nib[16]}, element j in byte j's low
+/// nibble, j+16 in its high one, value (code - 8) * d).
+void lat_q4_0_q8_1_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
+                         float* const* out, int r0, int r1);
 }  // namespace strata::kernels::cpu

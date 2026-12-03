@@ -37,6 +37,8 @@ std::vector<PeerRate> probe_peer_stores(const std::vector<int>& devs);
 // one line for the whole probe, then a warning for each slow pair, each line ready for stderr. ncard: the cards probed,
 // so a run that left a pair out is refused rather than reported as healthy
 inline std::vector<std::string> peer_report(const std::vector<PeerRate>& r, int ncard) {
+    if (ncard == 1)   // 单卡：无跨卡配对
+        return {};
     if (ncard < 2 || r.size() != (size_t) ncard * (size_t) (ncard - 1))
         throw std::logic_error("peer_report: " + std::to_string(r.size()) + " pairs probed for " + std::to_string(ncard) + " cards");
     // n (n - 1) entries, each a directed pair of distinct cards in range and none twice, are every pair once

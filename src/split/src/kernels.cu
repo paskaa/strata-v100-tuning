@@ -678,6 +678,11 @@ __global__ void __launch_bounds__(HD) k_att_merge(AttRing r, const float* qg, co
     unsigned long long* nin = (unsigned long long*) r.next_in + (tag & 1) * set_sz;
     auto word = [&](unsigned long long* b, int step, int k) { return b + step * slot_sz + ((size_t) t * ATT_OWN + hl) * W + k; };
     auto mine = [&](int chunk, int k) { return part[((size_t) t * NQH + chunk * ATT_OWN + hl) * W + k]; };
+    if constexpr (NCARD == 1) {   // one card: my partials are the whole sum, no ring
+        const int hg = g * ATT_OWN + hl;
+        out[((size_t) t * ATT_OWN + hl) * HD + i] = mine(g, i) / mine(g, HD + 1) * sigm(qg[((size_t) t * NQH + hg) * 2 * HD + HD + i]);
+        return;
+    }
     auto put = [&](unsigned long long* p, float v) {
         *(volatile unsigned long long*) p = (unsigned long long) __float_as_uint(v) | ((unsigned long long) tag << 32);
     };
@@ -964,6 +969,19 @@ __global__ void k_ring(Ring r, float* x, int T, const unsigned* tagp, int call, 
     // everything: written back into x
     for (int e = tid; e < T * NP; e += n) {
         const float2 v = take(ag + (size_t) e * W, tag);
+        x[2 * e] = v.x;
+        x[2 * e + 1] = v.y;
+    }
+}
+
+// One card (NCARD == 1): there is no peer and no ring. x is already the whole sum; a routed FFN (m.part) still needs
+// the experts' weighted rows written into x, so this runs the same addend and stores it in place (every thread reads
+// only the pair it writes, so the store is safe even with m.part unset, where it is a no-op)
+__global__ void k_ring_single(float* x, int T, RingMoe m) {
+    const int n = gridDim.x * blockDim.x, tid = blockIdx.x * blockDim.x + threadIdx.x;
+    for (int e = tid; e < T * NP; e += n) {
+        const int t = e / NP, p = e % NP;
+        const float2 v = ring_x2(x, m, T, t, p);
         x[2 * e] = v.x;
         x[2 * e + 1] = v.y;
     }
@@ -1777,6 +1795,12 @@ size_t ring_ag_words(int rows) { return (size_t) 2 * rows * N * 2; }
 void ring_sum(const Ring& r, float* x, int T, const unsigned* tag, int call, void* st, const RingMoe& m) {
     ring_call_check(call, "ring_sum");
     if (T > r.rows) throw std::runtime_error("ring_sum: more rows than the ring's buffers hold");
+    if (NCARD == 1) {   // one card: no peer, no ring; x is already the whole sum (a routed FFN still needs its write)
+        const int grid = std::max(4, std::min(40, (T * NP + 255) / 256));
+        k_ring_single<<<grid, 256, 0, (cudaStream_t) st>>>(x, T, m);
+        ck_launch("ring_sum (single)");
+        return;
+    }
     if (r.flags && T > MAXT) {
         if (r.f32) throw std::runtime_error("ring_sum: the chunk ring carries fp16 only");
         const int grid = std::min(RB_BLOCKS, std::max(4, (T * NP / NCARD + 255) / 256));

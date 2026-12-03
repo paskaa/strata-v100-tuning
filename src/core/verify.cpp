@@ -31,7 +31,9 @@
 #include "strata/core/native_head.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/peer_experts.hpp"
+#include "strata/core/latent_share.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/latent.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
@@ -956,6 +958,49 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     const uint64_t TS = (uint64_t) (s.idx_block - 1) * ID;
     const int max_in = (int) std::max<uint64_t>(std::max<uint64_t>(N, ZV), NH * HD);
 
+    // latent MoE: the A pack's native expert rows are ELL wide instead of n_embd.
+    {
+        const auto& lay0 = strata::kernels::cpu::expert_layout();
+        latent_ = lay0.native && !lay0.fmt.empty() && lay0.fmt[0].n_embd != (int64_t) N;
+        if (latent_) {
+            lat_H_ = (int64_t) N; lat_ELL_ = lay0.fmt[0].n_embd; lat_I_ = lay0.fmt[0].n_ff;
+            lat_G_ = 8; lat_E_ = (int) lay0.n_expert; lat_K_ = (int) K;
+            const char* dense = std::getenv("STRATA_LATENT_DENSE");
+            if (dense == nullptr || dense[0] == 0) {
+                err = "verify: latent A layout needs STRATA_LATENT_DENSE=<latent_dense_q8.bin>";
+                return false;
+            }
+            if (!lat_dense_.open(dense, g.n_layers, lat_G_, (int64_t) N, lat_ELL_, err)) {
+                err = "verify latent dense: " + err;
+                return false;
+            }
+            lat_fmt_ = lat_dense_.fmt();   // Q4DU: every D/U kernel call below derives from it
+            const char* apack = std::getenv("STRATA_LATENT_A");
+            lat_blob_ = (int64_t) lay0.max_blob;
+            if (apack == nullptr || apack[0] == 0) {
+                err = "verify: latent A layout needs STRATA_LATENT_A=<latent_a_pack/experts.bin>";
+                return false;
+            }
+            if (!lat_a_.open(apack, g.n_layers, lat_E_, lat_blob_, err)) {
+                err = "verify latent A: " + err;
+                return false;
+            }
+            {   // labels.bin beside the A pack: one int32 group label per (layer, expert), rows of E
+                std::string lp = apack;
+                const size_t slash = lp.find_last_of('/');
+                lp = slash == std::string::npos ? std::string("labels.bin") : lp.substr(0, slash + 1) + "labels.bin";
+                std::FILE* lf = std::fopen(lp.c_str(), "rb");
+                if (lf == nullptr) { err = "verify latent: " + lp + " missing"; return false; }
+                lat_labels_.resize((size_t) g.n_layers * (size_t) lat_E_);
+                const size_t got = std::fread(lat_labels_.data(), sizeof(int32_t), lat_labels_.size(), lf);
+                std::fclose(lf);
+                if (got != lat_labels_.size()) { err = "verify latent: " + lp + " is too small"; return false; }
+                for (const int32_t v : lat_labels_)
+                    if (v < 0 || v >= lat_G_) { err = "verify latent: bad group label " + std::to_string(v); return false; }
+            }
+        }
+    }
+
     // ---- mapped staging
     bool ok = mapped(T * 4, (void**) &h_tok_, (void**) &m_tok_) &&
               mapped(T * strata::kernels::kStepCount * 4, (void**) &h_step_, (void**) &m_step_) &&
@@ -1055,6 +1100,18 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         sink_.fetch = &Verifier::fetch_dma;
         sink_.ctx = this;
     }
+    if (latent_) {   // edge0 CPU share: the D stage's f32 xl rows land in mapped host memory (row t*G + g); the
+        // pool quantizes them into the native Q8_0 A activation on the host.  One cudaHostAlloc, OUTSIDE the
+        // carve so the count pass never touches it (running it inside ran the alloc twice and leaked the first).
+        if (!mapped((size_t) T * (size_t) lat_G_ * (size_t) lat_ELL_ * 4, (void**) &h_latxlq_, (void**) &m_latxlq_) ||
+            !mapped((size_t) T * (size_t) lat_G_ * ((size_t) lat_ELL_ / 32) * 34, (void**) &m_latact0_, (void**) &m_latact0_) ||
+            !mapped(64, (void**) &h_xlseq_, (void**) &m_xlseq_)) {
+            err = "verify: the latent xl mapped buffer failed"; return false;
+        }
+        if (cudaMalloc(&lat_act0_dev_, (size_t) T * (size_t) lat_G_ * ((size_t) lat_ELL_ / 32) * 34) != cudaSuccess) {
+            err = "verify: the latent act0 device scratch failed"; return false;
+        }
+    }
 
     // APR: the rotated copy of the expert input (nat_xr_, T x N floats) only where a layer's gate/up is
     // Hadamard-folded; its one reader is that layer's f.had_gu branch in the expert-input step below
@@ -1092,7 +1149,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N); hit_out_ = b.take<float>(T * K * N);
         hit_slot_ = b.take<int32_t>(T * K); hit_dst_ = b.take<int32_t>(T * K); hit_count_ = b.take<int32_t>(4);
         plan_ = b.take<int32_t>(2 * ((uint64_t) plan_i32_ + 16));
-        staging_ = b.take<uint8_t>((uint64_t) kStagingBlobs * strata::kernels::cpu::expert_layout().max_blob);
+        staging_ = b.take<uint8_t>((uint64_t) (latent_ ? 8 : 1) * kStagingBlobs * strata::kernels::cpu::expert_layout().max_blob);
         hit_xq_ = b.take<uint8_t>(T * (N / 32) * 34); hit_xs_ = b.take<float>(T * (N / 32));
         nat_xq_ = b.take<uint8_t>(T * (N / 32) * 36);
         nat_xr_ = had_gu_any ? b.take<float>(T * N) : nullptr;
@@ -1107,6 +1164,24 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         one_ = b.take<int32_t>(4);
         hist_snap_ = b.take<float>(T * HS);
         ple_key_ = b.take<float>(T * (uint64_t) strata::kernels::NG_HC_DIM); ple_val_ = b.take<float>(T * N);
+        if (latent_) {
+            const uint64_t LG = (uint64_t) lat_G_, LELL = (uint64_t) lat_ELL_;
+            lat_xq_ = b.take<uint8_t>(T * (N / 32) * 36);
+            lat_xlq_ = b.take<uint8_t>(T * LG * (LELL / 32) * 36);
+            lat_uq_ = b.take<uint8_t>(T * K * (LELL / 32) * 36);
+            hq_dev_ = b.take<uint8_t>(T * K * (LELL / 32) * 36);
+            lat_xl_ = b.take<float>(T * LG * LELL);
+            lat_yl_ = b.take<float>(T * K * LELL);
+            if (!shared_du_.d) {
+                shared_du_ = {latent_shared_d(), latent_shared_u(), 0};
+            }
+            if (!shared_du_.d) {
+                lat_du_.d = b.take<uint8_t>((uint64_t) g.n_layers * lat_dense_.d_bytes());
+                lat_du_.u = b.take<uint8_t>((uint64_t) g.n_layers * lat_dense_.u_bytes());
+            } else {
+                lat_du_ = shared_du_;
+            }
+        }
     };
     Bump count;
     carve(count);
@@ -1158,6 +1233,42 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     Bump real;
     real.base = (uint8_t*) arena_;
     carve(real);
+    if (latent_ && !shared_du_.d) {   // the carved pointers are real now: one blocking init-time
+        // upload, before any graph capture (with a shared pair there is nothing to upload)
+        for (int64_t l = 0; l < g.n_layers; ++l) {
+            const cudaError_t cd = cudaMemcpy(lat_du_.d_at(l, lat_dense_), lat_dense_.d(l),
+                                              lat_dense_.d_bytes(), cudaMemcpyHostToDevice);
+            const cudaError_t cu = cd == cudaSuccess ? cudaMemcpy(lat_du_.u_at(l, lat_dense_),
+                                                                  lat_dense_.u(l), lat_dense_.u_bytes(),
+                                                                  cudaMemcpyHostToDevice) : cd;
+            if (cu != cudaSuccess) {
+                err = "verify latent: the D/U upload failed at layer " + std::to_string(l) + " (" +
+                      std::string(cudaGetErrorString(cu)) + ")";
+                return false;
+            }
+        }
+    }
+    // the labels upload must not ride on the shared D/U pair: serve hands the pair to every verifier
+    // (set_shared_latent), in which case the block above is skipped -
+    // the labels device copy is still required by latent_plan_rows / latent_u_grouped
+    if (latent_) {
+        const size_t lb = lat_labels_.size() * sizeof(int32_t);
+        if (cudaMalloc((void**) &lat_labels_dev_, lb) != cudaSuccess ||
+            cudaMemcpy(lat_labels_dev_, lat_labels_.data(), lb, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "verify latent: the labels upload failed";
+            return false;
+        }
+    }
+    if (latent_) {   // Q3_K colscale: allocate every layer's device 1/s vector NOW, in plain stream
+        // context - the D stage's first call can otherwise land inside the verify
+        // window's CUDA graph capture, and cudaMalloc is not permitted while capturing
+        for (int64_t l = 0; l < g.n_layers; ++l)
+            if (strata::kernels::lat_gu_colscale_dev((int) l, (int) lat_ELL_) == nullptr &&
+                strata::kernels::lat_gu_colscale_host(l) != nullptr) {
+                err = "verify latent: the column-scale vectors could not be uploaded";
+                return false;
+            }
+    }
     {
         const int32_t one = 1;
         if (cudaMemcpy(one_, &one, sizeof one, cudaMemcpyHostToDevice) != cudaSuccess) {
@@ -2177,6 +2288,31 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
         stamp(l, 16, grp);
         const bool q8_ffn = gr_read_group(1, true, inj_, inj2_);   // true: nat_xq_ holds the MoE input's q8_1 (STRATA_QFUSE)
+        if (latent_ && grp == 0 && h_latxlq_ != nullptr) {   // the D stage: mixed_ is just normed, the router/plan/doorbell
+            // still run after it - the CPU pool's call (which starts at the ring this pre publishes) waits on the xl
+            // doorbell, so the D stage gets the whole router+plan+bell stretch of head start.
+            quantize_q8_1_rows(mixed_, T, (int) N, lat_xq_, cs);
+            iq_mmvq(strata::kernels::lat_dense_fmt_to_type(lat_fmt_),
+                    lat_du_.d_at(l, lat_dense_), lat_xq_, lat_xl_, (int) N,
+                    (int) (lat_G_ * lat_ELL_), T, cs);   // Q4DU: fmt->ggml type (8 Q8_0 / 2 Q4_0)
+            // Q3_K shared column scales: A rows are A*diag(s), so scale x by 1/s HERE - once, before every consumer
+            // below (the GPU experts' q8_1, the act0 q8_0, the CPU pool's f32 doorbell) reads lat_xl_.
+            if (const float* inv = strata::kernels::lat_gu_colscale_dev((int) l, (int) lat_ELL_))
+                strata::kernels::lat_colscale_rows(lat_xl_, (int64_t) T * (int64_t) lat_G_, (int) lat_ELL_, inv, cs);
+            quantize_q8_1_rows(lat_xl_, T * lat_G_, (int) lat_ELL_, lat_xlq_, cs);
+            // quantize into a DEVICE buffer, then the copy engine lands it in mapped host memory (async, off the
+            // compute stream's serial chain).  Bit-exact to the host's from_float (probe_std); the xlseq doorbell
+            // after both copies covers it.
+            quantize_q8_0_rows(lat_xl_, (long long) T * lat_G_, (long long) lat_ELL_, lat_act0_dev_, cs);
+            cudaMemcpyAsync(m_latact0_, lat_act0_dev_,
+                            (size_t) T * (size_t) lat_G_ * ((size_t) lat_ELL_ / 32) * 34,
+                            cudaMemcpyDeviceToHost, cs);
+            cudaMemcpyAsync(m_latxlq_, lat_xl_, (size_t) T * (size_t) lat_G_ * (size_t) lat_ELL_ * 4,
+                            cudaMemcpyDeviceToHost, cs);
+            if (trace_m_ != nullptr) gpu_stamp(trace_m_, (l * kProfPer + 35) * 2, cs);   // K0-probe: D2H done
+            doorbell_publish_value(nullptr, nullptr, nullptr, 0, 0, nullptr, nullptr, nullptr,
+                                   (uint32_t*) m_xlseq_, (uint32_t) l + 1, cs);
+        }
         stamp(l, 32, grp);   // the profile only: the FFN-side read ends here, the router starts
         // with CPU experts in the window the shared expert forks off once the doorbell is published (it no longer
         // competes with it for the GPU's first microseconds); STRATA_SH_FORK_LATE=0 forks at the top as before
@@ -2380,7 +2516,93 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
         };
         bool hits_in_combine = false;
-        if (ar_on()) {
+        if (latent_) {
+            // A latent pack runs its routed experts on the latent width ELL: the D stage (in pre(l,0), above) wrote
+            // lat_xlq_ (q8_1 rows of xl) and published the xlseq doorbell; the CPU pool's share of the U-stage (its
+            // hq rows, in m_ymiss_) is fused below.  A reads q8_1 rows of xl (row = token*G + labels[expert]).
+            static const bool u_gpu_mode = [] { const char* v = std::getenv("STRATA_LATENT_U_GPU"); return v != nullptr && std::atoi(v) != 0; }();
+            if (device_plan_ && !u_gpu_mode) {   // the non-u_gpu tail ends in the mapped add's wait: no skip-aware variant yet
+                err = "verify latent: device-plan requires STRATA_LATENT_U_GPU=1";
+                return false;
+            }
+            if (device_plan_) {                  // the device built this group's plan (all-resident)
+                wait_flag_ge_or(m_flagA_, ring, skip_ + grp, cs);
+                copy_i32_from_mapped_unless(pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, skip_ + grp, ring, cs);
+            } else {
+                wait_flag_ge(m_flagA_, ring, cs);   // the pool published this group's GPU plan
+                copy_i32_from_mapped(pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, cs);
+            }
+            int32_t* p_tokw = const_cast<int32_t*>(p_tok);
+            latent_plan_rows(p_tokw, p_dst, p_counts, ids_ + (size_t) tb * K,
+                             lat_labels_dev_ + (size_t) l * (size_t) lat_E_, lat_E_, tb, lat_G_, (int) K, cs);
+            float* lat_yl_grp = lat_yl_ + (size_t) tb * K * (size_t) lat_ELL_;
+            const auto& LF = lay.fmt[(size_t) l];
+            const NativeExpertLayout La = native_expert_layout(LF.gu_type, LF.d_type, (int) lat_ELL_, (int) lat_I_);
+            stamp(l, 19, grp);
+            native_expert_grouped(La, p_ptr, p_start, p_counts, p_dst, p_tok, cap, cap, lat_xlq_, hit_scratch_,
+                                  lat_yl_grp, cs, 0);   // the VRAM-resident share
+            stamp(l, 20, grp);
+            if (device_plan_)
+                wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs);   // no PCIe share in an all-resident plan
+            else
+                wait_flag_ge(m_flagB_, ring, cs);           // the PCIe share's blobs are staged (DMA) or mapped
+            if (sink_.pcie_mode == 2) {                     // stage with a copy kernel, then point at staging
+                const int64_t per = 4 * kStagingBlobs;      // latent: each group's whole PCIe share fits (n*K <= 64)
+                uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
+                fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs);
+                rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), cs);
+            }
+            stamp(l, 21, grp);
+            native_expert_grouped(La, p_ptr2, p_start2, p_counts + 2, p_dst, p_tok, cap, cap, lat_xlq_, hit_scratch_,
+                                  lat_yl_grp, cs, kPcieGroupRows);   // the PCIe share
+            // U: route r reads yl[r] and U[labels[ids[r]]]; the result is hit_out (one K*N block per group, route order)
+            { static bool dbg_once = true;
+              if (dbg_once) { dbg_once = false;
+                std::fprintf(stderr, "DBG verify latent_uq: ptr=%p latent_=%d T=%lld K=%lld tb=%lld grp=%lld l=%lld "
+                             "cap=%lld arena_=%p shared_d=%p shared_u=%p\n",
+                             (const void*) lat_uq_, (int) latent_, (long long) T, (long long) K,
+                             (long long) tb, (long long) grp, (long long) l, (long long) cap,
+                             (const void*) arena_, (const void*) shared_du_.d, (const void*) shared_du_.u); } }
+            quantize_q8_1_rows(lat_yl_grp, cap, (int) lat_ELL_, lat_uq_, cs);
+            latent_u_grouped(lat_du_.u_at(l, lat_dense_), (const uint8_t*) lat_uq_, ids_ + (size_t) tb * K,
+                             lat_labels_dev_ + (size_t) l * (size_t) lat_E_, lat_E_, cap, (int) lat_ELL_, (int) N,
+                             hit_out, cs, lat_fmt_);
+            static const bool seg_split = std::getenv("STRATA_SEG_SPLIT") != nullptr;
+            static const bool u_gpu = [] { const char* v = std::getenv("STRATA_LATENT_U_GPU"); return v != nullptr && std::atoi(v) != 0; }();
+            if (u_gpu) {   // knife-0: the CPU's hq rows -> U on the GPU, into parts_ directly (fused wait + U.hq + hit_out)
+                if (trace_m_ != nullptr) gpu_stamp(trace_m_, (l * kProfPer + 36) * 2, cs);   // T-TRI breadcrumb (not a profile slot)
+                if (device_plan_)
+                    wait_flag_ge_or(m_flag_, ring, skip_ + grp, cs);   // E-6 latent: no CPU rows in an all-resident plan
+                else
+                    wait_flag_ge(m_flag_, ring, cs);   // separate 1-block wait (not 12800 fused spins)
+                if (trace_m_ != nullptr) gpu_stamp(trace_m_, (l * kProfPer + 37) * 2, cs);   // T-TRI breadcrumb
+                // knife-0: a copy KERNEL, not cudaMemcpyAsync: a host-issued H2D inside the verify window (the GPU
+                // spinning on the flag it raises) is the issue #31 driver-lock deadlock; the kernel moves the same
+                // bytes with no host CUDA call (the engine's own remedy for this path, generate.cpp:10329-10333).
+                strata::kernels::copy_bytes_from_mapped(hq_dev_, m_ymiss_ + (size_t) tb * K * N,
+                                                        (size_t) cap * ((size_t) lat_ELL_ / 32 * 36), cs);
+                strata::kernels::latent_u_matvec(lat_du_.u_at(l, lat_dense_),
+                                                 (const uint8_t*) hq_dev_,
+                                                 ids_ + (size_t) tb * K, lat_labels_dev_ + (size_t) l * (size_t) lat_E_,
+                                                 p_dst, p_counts + 1, (int64_t) lat_E_, cap,
+                                                 (int) lat_ELL_, (int) N, (int) lat_G_, parts_out, cs, lat_fmt_);
+                moe_hit_set(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);   // knife-0: assign, as u0 does
+                if (trace_m_ != nullptr) gpu_stamp(trace_m_, (l * kProfPer + 38) * 2, cs);   // T-TRI breadcrumb
+            } else if (seg_split) {   // the measured three-step form (wait / copy / add separated)
+                stamp(l, 32, grp);
+                wait_flag_ge(m_flag_, ring, cs);
+                stamp(l, 33, grp);
+                copy_rows_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N, p_dst, p_counts + 1, cs);
+                stamp(l, 34, grp);
+                moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
+                stamp(l, 35, grp);
+            } else {
+                wait_flag_ge(m_flag_, ring, cs);            // the CPU pool's share is in the mapped rows
+                copy_rows_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N, p_dst, p_counts + 1, cs);
+                moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
+            }
+            hits_in_combine = false;
+        } else if (ar_on()) {
             strata::dispatch::note("experts layer: all-resident device plan, grouped experts straight into the parts (no doorbell, no CPU rows)");
             stamp(l, 19, grp);
             grouped(p_ptr, p_start, p_counts, 0, parts_out, true);
@@ -3491,9 +3713,13 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         const int tb = gtb[grp], n = gte[grp] - gtb[grp];
         progress_at("verify window: the CPU experts of layer", l);
         if (remote_opt_) remote_opt_->begin(h_w_ + (size_t) tb * ss.k, tb, n);
-        if (pool != nullptr)
+        if (pool != nullptr) {
+            strata::core::latent_xl_current() = h_latxlq_;
+            strata::core::latent_xlseq_current() = h_xlseq_;
+            strata::core::latent_act0_current() = m_latact0_;
             pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, n, ss.k,
                  h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);
+        }
         if (remote_opt_) remote_opt_->end();
         VDBG("layer %lld served\n", (long long) l);
         if (g_trace) trace_ev(*(volatile uint32_t*) h_flagA_ == want ? "SERVED" : "SERVED-NO-PLAN-YET", k, l,
@@ -4772,7 +4998,12 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         // The recorded graph consumes the helper mask and weighted sum just as
         // the solo graph does. Reset both and supply this layer's routing weights.
         if (remote_opt_) remote_opt_->begin(h_w_, 0, S);
-        if (pool != nullptr) pool(user, h_x_, h_ids_, S, ss_->k, h_ymiss_, l);
+        if (pool != nullptr) {
+            strata::core::latent_xl_current() = h_latxlq_;
+            strata::core::latent_xlseq_current() = h_xlseq_;
+            strata::core::latent_act0_current() = m_latact0_;
+            pool(user, h_x_, h_ids_, S, ss_->k, h_ymiss_, l);
+        }
         if (remote_opt_) remote_opt_->end();
         progress_tick();
         std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -4987,7 +5218,12 @@ int Verifier::batch_serve(PoolMultiFn pool, void* user) {
         cur_layer_ = want - 1;
         set_plan_slot(0);
         if (remote_opt_) remote_opt_->begin(h_w_, 0, S);
-        if (pool != nullptr) pool(user, h_x_, h_ids_, S, ss_->k, h_ymiss_, lb_ + k);
+        if (pool != nullptr) {
+            strata::core::latent_xl_current() = h_latxlq_;
+            strata::core::latent_xlseq_current() = h_xlseq_;
+            strata::core::latent_act0_current() = m_latact0_;
+            pool(user, h_x_, h_ids_, S, ss_->k, h_ymiss_, lb_ + k);
+        }
         if (remote_opt_) remote_opt_->end();
         progress_tick();
         std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -5338,9 +5574,13 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
         set_plan_slot(grp);
         const int tb = gtb[grp], n = gte[grp] - gtb[grp];
         progress_at("verify window (pipelined): the CPU experts of layer", l);
-        if (pool != nullptr)
+        if (pool != nullptr) {
+            strata::core::latent_xl_current() = h_latxlq_;
+            strata::core::latent_xlseq_current() = h_xlseq_;
+            strata::core::latent_act0_current() = m_latact0_;
             pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, n, ss.k,
                  h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);
+        }
         if (g_trace) trace_ev(*(volatile uint32_t*) h_flagA_ == want ? "SERVED" : "SERVED-NO-PLAN-YET", fl_k_, l,
                               (int64_t) ms_since(b));
         progress_tick();

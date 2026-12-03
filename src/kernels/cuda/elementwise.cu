@@ -420,6 +420,34 @@ void copy_i32_from_mapped(int32_t* dst, const int32_t* src, int64_t n, void* str
     check_launch("copy_i32_from_mapped");
 }
 
+// knife-0: a plain byte copy of mapped host memory into device memory, as a KERNEL.  The host-issued
+// cudaMemcpyAsync inside a verify window (the GPU spinning on the flag it raises) is the path issue #31 shows
+// stuck on a driver lock; a kernel moves the same bytes with no host CUDA call in the window.
+__global__ void copy_bytes16_from_mapped_kernel(uint4* __restrict__ dst, const volatile uint4* src, int64_t n4) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n4) {
+        const uint4 v = const_cast<const uint4*>(src)[i];
+        dst[i] = v;
+    }
+}
+__global__ void copy_bytes_from_mapped_kernel(uint8_t* __restrict__ dst, const volatile uint8_t* src, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = const_cast<const uint8_t*>(src)[i];
+}
+void copy_bytes_from_mapped(void* dst, const void* src, int64_t bytes, void* stream) {
+    if (bytes <= 0) return;
+    const cudaStream_t s = (cudaStream_t) stream;
+    if ((bytes & 15) == 0 && ((uintptr_t) dst & 15) == 0 && ((uintptr_t) src & 15) == 0) {
+        const int64_t n4 = bytes / 16;
+        copy_bytes16_from_mapped_kernel<<<(unsigned) ((n4 + 255) / 256), 256, 0, s>>>(
+            (uint4*) dst, (const volatile uint4*) src, n4);
+    } else {
+        copy_bytes_from_mapped_kernel<<<(unsigned) ((bytes + 255) / 256), 256, 0, s>>>(
+            (uint8_t*) dst, (const volatile uint8_t*) src, bytes);
+    }
+    check_launch("copy_bytes_from_mapped");
+}
+
 void copy_from_mapped_multi(const MappedCopy* copies, int n, void* stream) {
     if (n <= 0) return;
     if (n > 8) { std::fprintf(stderr, "copy_from_mapped_multi: at most 8 copies\n"); std::exit(1); }

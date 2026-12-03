@@ -1,5 +1,7 @@
 // src/kernels/cpu/pool.cpp - P2.S3: the CPU expert pool.  Read pool.hpp first; it explains the protocol.
 #include "strata/kernels/cpu/pool.hpp"
+#include "strata/kernels/f16_bits.hpp"
+#include "strata/kernels/cpu/kq_avx2.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
@@ -87,6 +89,45 @@ std::vector<int> g_pool_cores;   // --pool-cores: set once at start-up, before t
 }  // namespace
 void set_pool_cores(const std::vector<int>& cpus) { g_pool_cores = cpus; }
 const std::vector<int>& pool_cores_setting() { return g_pool_cores; }
+
+// ---- latent MoE (edge0): the single-row scalar reference for the pool's mode 7 (Q8_0/Q4_0 x Q8_1) ----
+static float lat_q8_0_q8_1_row(const uint8_t* row, const uint8_t* xq, int ncols) {
+    const int nb = ncols / 32;
+    float acc = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* wb = row + (size_t) b * 34;
+        const uint8_t* xb = xq + (size_t) b * 36;
+        const float dw = strata::kernels::f32_from_f16((uint16_t)(wb[0] | (wb[1] << 8)));
+        const float dx = strata::kernels::f32_from_f16((uint16_t)(xb[0] | (xb[1] << 8)));
+        const int8_t* ws = (const int8_t*)(wb + 2);
+        const int8_t* xs = (const int8_t*)(xb + 4);
+        int s = 0;
+        for (int j = 0; j < 32; ++j) s += (int)xs[j] * (int)ws[j];
+        acc += dw * dx * (float) s;
+    }
+    return acc;
+}
+// Q4DU: the Q4_0 form of the same row - {f16 d; uint8 nib[16]} blocks, element j in byte j's low
+// nibble, j+16 in its high one, value (code - 8) * d; the reference for the AVX2 path's numbers.
+static float lat_q4_0_q8_1_row(const uint8_t* row, const uint8_t* xq, int ncols) {
+    const int nb = ncols / 32;
+    float acc = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* wb = row + (size_t) b * 18;
+        const uint8_t* xb = xq + (size_t) b * 36;
+        const float dw = strata::kernels::f32_from_f16((uint16_t)(wb[0] | (wb[1] << 8)));
+        const float dx = strata::kernels::f32_from_f16((uint16_t)(xb[0] | (xb[1] << 8)));
+        const int8_t* xs = (const int8_t*)(xb + 4);
+        int s = 0;
+        for (int j = 0; j < 16; ++j) {
+            const int byte_ = wb[2 + j];
+            s += (int)xs[j] * ((int)(byte_ & 0xF) - 8);
+            s += (int)xs[j + 16] * ((int)(byte_ >> 4) - 8);
+        }
+        acc += dw * dx * (float) s;
+    }
+    return acc;
+}
 
 std::vector<LogicalCpuInfo> logical_cpu_layout() {
     std::vector<LogicalCpuInfo> out;
@@ -1196,6 +1237,44 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
             const int e = (int) i / parts_b_, part = (int) i % parts_b_;
             const int r0 = H * part / parts_b_, r1 = H * (part + 1) / parts_b_;
             s2_expert_down_rows(jobs_[e].blob, split_[(size_t) e].a2, jobs_[e].out, r0, r1);
+        } else if (mode_ == 7) {
+            // latent MoE (edge0): a row range of one of the D/U matvecs (Q8_0 weights x Q8_1 acts).
+            // AVX-2 when the host has it (one loaded weight row serves all the tokens; the scalar
+            // lat_q8_0_q8_1_row below is the fallback and the reference for the numbers).
+            const int64_t R = mrows_, T = mtasks_;
+            const int64_t g0 = R * (int64_t) i / T, g1 = R * (int64_t) (i + 1) / T;
+            int64_t base = 0;
+            for (int m = 0; m < lmv_n_ && base < g1; ++m) {
+                const LatentMatvec& mv = lmv_[m];
+                if (base + mv.nrows > g0) {
+                    const int r0 = (int) std::max<int64_t>(g0 - base, 0);
+                    const int r1 = (int) std::min<int64_t>(g1 - base, mv.nrows);
+                    // Q4DU: the matvec's row bytes decide the format (18 vs 34 per 32-value
+                    // block - set by the caller from LatentDense::row_b()); no other plumbing.
+                    const bool lat_q4 = mv.row_bytes == (size_t) (mv.ncols / 32) * 18;
+                    if (lat_q4) {
+                        if (strata::kernels::cpu::cpu_avx2_ok())
+                            strata::kernels::cpu::lat_q4_0_q8_1_rows(mv.w, mv.row_bytes, mv.ncols, mv.act, mv.nt,
+                                                                     mv.out, r0, r1);
+                        else
+                            for (int r = r0; r < r1; ++r) {
+                                const uint8_t* row = mv.w + (size_t) r * mv.row_bytes;
+                                for (int t = 0; t < mv.nt; ++t)
+                                    mv.out[t][r] = lat_q4_0_q8_1_row(row, (const uint8_t*) mv.act[t], mv.ncols);
+                            }
+                    } else
+                    if (strata::kernels::cpu::cpu_avx2_ok())
+                        strata::kernels::cpu::lat_q8_0_q8_1_rows(mv.w, mv.row_bytes, mv.ncols, mv.act, mv.nt,
+                                                                 mv.out, r0, r1);
+                    else
+                        for (int r = r0; r < r1; ++r) {
+                            const uint8_t* row = mv.w + (size_t) r * mv.row_bytes;
+                            for (int t = 0; t < mv.nt; ++t)
+                                mv.out[t][r] = lat_q8_0_q8_1_row(row, (const uint8_t*) mv.act[t], mv.ncols);
+                        }
+                }
+                base += mv.nrows;
+            }
         } else if (mode_ >= 5) {
             // plan v0.3 P6: native layers, 5 = gate/up rows, 6 = down rows (the layer's own n_ff / n_embd: Flash-Next's
             // FF / H, or another family's smaller expert)
@@ -1392,6 +1471,25 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
     multi_bytes += (int64_t) n * (int64_t) f.bytes;
     mode_ = 0;
     ms_drain_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+void ExpertPool::run_latent_rows(LatentMatvec* mv, int n) {
+    if (n <= 0) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool diag_a = std::getenv("STRATA_DIAG_A") != nullptr;
+    int64_t rows = 0, bytes = 0;
+    for (int m = 0; m < n; ++m) { rows += mv[m].nrows; bytes += (int64_t) mv[m].row_bytes * mv[m].nrows; }
+    lmv_ = mv;
+    lmv_n_ = n;
+    mrows_ = rows;
+    mtasks_ = phase_tasks(rows);
+    run_phase(7, mtasks_);
+    mode_ = 0;
+    const double wall = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (diag_a)
+        std::fprintf(stderr, "DIAGU groups=%d rows=%lld tasks=%d bytes=%lld wall=%.3f ms = %.1f GB/s\n",
+                     n, (long long) rows, mtasks_, (long long) bytes, wall, (double) bytes / wall / 1e6);
+    ms_drain_ += wall;
 }
 
 void ExpertPool::run(ExpertJob* jobs, int n) {

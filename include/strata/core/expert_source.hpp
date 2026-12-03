@@ -22,6 +22,7 @@
 #pragma once
 
 #include "strata/core/expert_cache.hpp"
+#include "strata/core/latent_dense.hpp"
 #include "strata/core/pinned.hpp"
 #include "strata/core/exchange_storage.hpp"
 #include "strata/core/hit_hook.hpp"
@@ -505,6 +506,16 @@ struct ExpertDispatch {
     RemoteExperts* remote[3] = {}; ///< optional CUDA1..3 tiers for otherwise CPU-served rows
     int remote_count = 0;
     int64_t n_expert = strata::kernels::cpu::NE;
+
+    // latent MoE (edge0): the CPU pool's latent share (set once at dispatch init from the verify's lat_*)
+    bool latent = false;                         ///< this is a latent pack (D/U + ELL-width experts)
+    int64_t lat_H = 0, lat_ELL = 0, lat_I = 0;   ///< 2560 / 1792 / 640
+    int lat_G = 0, lat_E = 0;                    ///< groups (8) / experts per layer (512)
+    const LatentDense* lat_dense = nullptr;      ///< host D/U (mmap), read-only
+    const int32_t* lat_labels = nullptr;         ///< host group labels, (n_layers * lat_E), read-only
+    const uint8_t* lat_xlq = nullptr;            ///< this window's D-stage f32 xl rows (mapped, row t*G + g), read-only
+    const uint32_t* lat_xlseq = nullptr;         ///< the D stage's doorbell word; >= layer+1 means the rows are in
+    const uint8_t* lat_act0 = nullptr;           ///< DESIGN-4: the D rows as Q8_0, quantized on the GPU (mapped)
 
     /// Counters, for the driver to report rather than for control flow.
     int64_t layers = 0;

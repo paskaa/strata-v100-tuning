@@ -260,15 +260,20 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
     // type table by the id, so asking it about 144 reads past the table): their geometry and activation format (Q8_0)
     // are known here, and their rows run on tq_cpu.hpp.
     const bool tq_g = tq_supported(gu_type), tq_d = tq_supported(d_type);
+    // NVFP4 has no ggml-cpu vec_dot (its rows run on the nvfp4_512 / nvfp4_256 paths below, or on the GPU's
+    // Split<40> kernel), so the generic vec_dot check below would refuse it; the geometry and the activation
+    // format (Q8_0) are known here, and the same blck_size/type_size checks below still apply.
+    const bool nv4_g = (gu_type == kNvfp4Type), nv4_d = (d_type == kNvfp4Type);
     const ggml_type_traits_cpu* tg = tq_g ? nullptr : traits(gu_type);
     const ggml_type_traits_cpu* td = tq_d ? nullptr : traits(d_type);
-    if ((!tq_g && (tg == nullptr || tg->vec_dot == nullptr)) || (!tq_d && (td == nullptr || td->vec_dot == nullptr))) {
+    if ((!tq_g && !nv4_g && (tg == nullptr || tg->vec_dot == nullptr)) ||
+        (!tq_d && !nv4_d && (td == nullptr || td->vec_dot == nullptr))) {
         err = "native experts: ggml-cpu has no dot product for type " +
               std::to_string(!tq_g && !(tg && tg->vec_dot) ? gu_type : d_type);
         return false;
     }
-    const ggml_type vdt_g = tq_g ? GGML_TYPE_Q8_0 : tg->vec_dot_type;
-    const ggml_type vdt_d = tq_d ? GGML_TYPE_Q8_0 : td->vec_dot_type;
+    const ggml_type vdt_g = (tq_g || nv4_g) ? GGML_TYPE_Q8_0 : tg->vec_dot_type;
+    const ggml_type vdt_d = (tq_d || nv4_d) ? GGML_TYPE_Q8_0 : td->vec_dot_type;
     const ggml_type_traits_cpu* ag = traits(vdt_g);
     const ggml_type_traits_cpu* ad = traits(vdt_d);
     if (ag == nullptr || ag->from_float == nullptr || ad == nullptr || ad->from_float == nullptr) {

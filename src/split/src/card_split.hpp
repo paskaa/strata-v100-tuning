@@ -10,7 +10,7 @@ namespace fnx {
 // writes into every card; CUDA allows eight peer connections a card on PCIe, so nine cards at most, and nine fails the
 // head split: NCARD_MAX is the largest count that passes both). 2, 3, 4, 6, 8
 constexpr int NCARD_MAX = 8;
-constexpr bool ncard_ok(int n) { return n >= 2 && n <= NCARD_MAX && NQH % n == 0 && NVH % n == 0 && FF / 32 >= n; }
+constexpr bool ncard_ok(int n) { return n >= 1 && n <= NCARD_MAX && NQH % n == 0 && NVH % n == 0 && FF / 32 >= n; }
 
 // Value heads in key-head order (index i = k * (NVH / NKH) + s for value head s * NKH + k: a key head's value heads
 // side by side), dealt in n equal runs: card c takes i in [c NVH / n, (c + 1) NVH / n). Its key heads are the ones
@@ -83,7 +83,7 @@ constexpr bool all_sound() {
 static_assert(split_check::matches(split_check::K3, split_check::V3, split_check::F3), "the split rule moves three cards' split");
 static_assert(split_check::matches(split_check::K2, split_check::V2, split_check::F2), "the split rule moves two cards' split");
 static_assert(split_check::all_sound(), "the split rule breaks for a supported count");
-static_assert(ncard_ok(2) && ncard_ok(3) && ncard_ok(4) && ncard_ok(6) && ncard_ok(8) && !ncard_ok(5) && !ncard_ok(7) && !ncard_ok(9),
-              "the supported counts are 2, 3, 4, 6 and 8 (the Makefile's list)");
+static_assert(ncard_ok(1) && ncard_ok(2) && ncard_ok(3) && ncard_ok(4) && ncard_ok(6) && ncard_ok(8) && !ncard_ok(5) && !ncard_ok(7) && !ncard_ok(9),
+              "the supported counts are 1, 2, 3, 4, 6 and 8 (the Makefile's list)");
 
 }  // namespace fnx

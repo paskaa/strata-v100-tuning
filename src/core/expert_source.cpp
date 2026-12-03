@@ -8,6 +8,10 @@
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/core/remote_experts.hpp"
 #include "strata/core/peer_experts.hpp"
+#include "strata/core/latent_share.hpp"
+#include "strata/kernels/f16_bits.hpp"
+#include "ggml.h"
+#include "ggml-cpu.h"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/artifact/gguf_reader.hpp"
@@ -4885,10 +4889,309 @@ int tail_skip_rank() {
 }
 void set_tail_skip_rank(int r) { g_tail_skip_rank.store(r > 0 && r < 10 ? r : 0, std::memory_order_relaxed); }
 
+static void lat_quant_q8_1(const float* x, int n, uint8_t* o) {   // = quantize_q8_1_kernel, per 32: d, sum, qs
+    const int nb = n / 32;
+    for (int b = 0; b < nb; ++b) {
+        const float* xb = x + b * 32;
+        uint8_t* ob = o + b * 36;
+        float amax = 0.0f, sum = 0.0f;
+        for (int j = 0; j < 32; ++j) {
+            const float v = xb[j];
+            amax = fmaxf(amax, fabsf(v));
+            sum += v;
+        }
+        const float d32 = amax / 127.0f;
+        const float d = fabsf(d32) > 65504.0f ? copysignf(65504.0f, d32) : d32;
+        const uint16_t dh = strata::kernels::f16_from_f32(d);
+        const uint16_t sh = strata::kernels::f16_from_f32(sum);
+        ob[0] = (uint8_t)(dh & 0xFFu); ob[1] = (uint8_t)(dh >> 8);
+        ob[2] = (uint8_t)(sh & 0xFFu); ob[3] = (uint8_t)(sh >> 8);
+        int8_t* q = (int8_t*)(ob + 4);
+        // amax/sum stay scalar above (their order feeds the f16 d/sum - a SIMD reduction would
+        // reorder it).  The qs loop is per element, no reduction: the AVX2 copy in kq_avx2.cpp.
+        // THE 32-float SNAPSHOT is the race fix (probe-proven 2026-11-04): lh has a writer that
+        // races this read - consuming it at a different moment changed the window's output (the
+        // day's whole "parity red" chain).  The copy pins what the quant consumes, a few ns/block.
+        // STRATA_LH_WHO=1 double-reads to catch the writer in the act.
+        static const bool qs_simd_off = std::getenv("STRATA_NO_QS_SIMD") != nullptr;
+        static const bool lh_who = std::getenv("STRATA_LH_WHO") != nullptr;
+        float snap[32];
+        std::memcpy(snap, xb, 32 * sizeof(float));
+        if (lh_who) {   // read it again right away: a racing writer shows up as a delta
+            static std::atomic<int> lh_diffs{0};
+            for (int j = 0; j < 32; ++j)
+                if (snap[j] != xb[j]) {
+                    if (lh_diffs.fetch_add(1) < 8)
+                        std::fprintf(stderr, "LHWHO b=%d j=%d: before %g after %g\n", b, j, snap[j], xb[j]);
+                    break;
+                }
+        }
+        if (amax != 0.0f && !qs_simd_off && strata::kernels::cpu::kq256_supported(8))
+            strata::kernels::cpu::lat_quant_q8_1_qs_avx2(snap, &d, q);
+        else {
+            for (int j = 0; j < 32; ++j) {
+                float v;
+                if (amax == 0.0f) v = 0.0f;
+                else v = roundf(xb[j] / d);
+                v = v > 127.0f ? 127.0f : (v < -127.0f ? -127.0f : v);
+                q[j] = (int8_t) v;
+            }
+        }
+    }
+}
+
+// ---- latent MoE: the CPU pool's expert arithmetic (edge0).  The GPU computes the whole window's D stage
+// and its result (the q8_1 image of xl, row t*G + g) is in mapped host memory - the pool never recomputes D.
+// Per CPU-served entry (kind == -1): the A blob computes h = A[e] . xl[t,g] (I then ELL, the pool's native
+// row phases over the GPU's own quantized xl rows), then contribution = U[g] . q8_1(h) as a mode-7 row dot
+// spread over the workers, written into the entry's mapped row (out + i*H).
+static void latent_cpu_run(ExpertDispatch& d, const float* x_f, const int32_t* ids,
+                           int64_t n_tok, int64_t k, const int32_t* kind, float* out) {
+    using namespace strata::kernels::cpu;
+    const int64_t l = d.layers;
+    const NativeFmt& f = expert_layout().fmt[(size_t) l];
+    const int64_t ELL = d.lat_ELL, H = d.lat_H;
+    const int G = d.lat_G, E = d.lat_E;
+    const strata::core::LatentDense& dd = *d.lat_dense;
+    const uint8_t* U = dd.u(l);
+    const int32_t* labels = d.lat_labels + (size_t) l * (size_t) E;
+    const size_t u_row = dd.u_row_bytes();
+    const size_t xlq_row = (size_t) (ELL / 32) * 36;
+    const double t_enter_ms = (double) std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count() / 1e6;   // PROBE-OTHER: entry
+
+    // the CPU entries: j -> (entry index i, token, expert, group); the groups used
+    static thread_local std::vector<int64_t> ent_i;
+    static thread_local std::vector<int> ent_t, ent_e, ent_g;
+    ent_i.clear(); ent_t.clear(); ent_e.clear(); ent_g.clear();
+    bool used[64] = {};
+    for (int64_t i = 0; i < n_tok * k; ++i) {
+        if (kind[i] != -1) continue;
+        const int32_t e = ids[i];
+        if (e < 0 || e >= E) { d.failed = true; d.fail = "a routed expert id is out of range"; d.fail_layer = l; d.fail_expert = e; return; }
+        const int g = labels[(size_t) e];
+        if (g < 0 || g >= G) { d.failed = true; d.fail = "latent: a bad group label"; d.fail_layer = l; d.fail_expert = e; return; }
+        ent_i.push_back(i); ent_t.push_back((int) (i / k)); ent_e.push_back(e); ent_g.push_back(g);
+        if (g < 64) used[g] = true;
+    }
+    if (ent_t.empty()) return;
+    static const bool s_pool_trace = std::getenv("STRATA_POOL_TRACE") != nullptr;
+    if (s_pool_trace) std::fprintf(stderr, "POOL-ENTRY l=%d\n", (int) l);
+    const float* xl = (const float*) d.lat_xlq;   // the D stage's f32 rows (mapped), row t*G + g
+    if (xl == nullptr) { d.failed = true; d.fail = "latent CPU share: no D result for this window"; d.fail_layer = l; return; }
+    double t_xlseq_ms = 0.0;
+    if (d.lat_xlseq != nullptr) {   // the D stage's doorbell: the rows of layer l are in when it reaches l+1
+        const uint32_t want = (uint32_t) (l + 1);
+        if (s_pool_trace) std::fprintf(stderr, "POOL-DOORBELL l=%d want=%u got=%u\n", (int) l, want, *(volatile const uint32_t*) d.lat_xlseq);
+        const auto t0 = std::chrono::steady_clock::now();
+        while (*(volatile const uint32_t*) d.lat_xlseq < want) {
+            if (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() > 20000.0) {
+                d.failed = true; d.fail = "latent CPU share: the D rows never arrived for this layer";
+                d.fail_layer = l;
+                return;
+            }
+            std::this_thread::yield();
+        }
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        t_xlseq_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (s_pool_trace) std::fprintf(stderr, "POOL-QUANT l=%d\n", (int) l);
+    }
+
+    // ---- A: the blob experts on the pool's native row phases.  The activation is quantized ON THE HOST from
+    // the D stage's f32 rows (native_quant_act -> the blobs' vec_dot_type, Q8_0 for NVFP4); the layer's
+    // Hadamard fold stays off - the D output is already in the blob's own basis (v1's verified fix).
+    const double t_ew_ms = (double) std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count() / 1e6;   // PROBE-OTHER: ew end
+    static thread_local std::vector<float> lh;
+    static thread_local std::vector<uint8_t> act;   // one Q8_0 activation row per CPU entry
+    static thread_local std::vector<ExpertJobMulti> jobs;
+    static thread_local std::vector<char> taken;
+    lh.assign((size_t) ent_t.size() * (size_t) ELL, 0.f);
+    jobs.clear();
+    taken.assign(ent_t.size(), 0);
+    NativeFmt f_nr = f; f_nr.had_gu = false;   // no rotation: the D output is the blob's own basis
+    const size_t act_row = f.act_bytes;        // per-entry activation bytes (the gu vec_dot_type, Q8_0)
+    // DESIGN-4: the act rows arrive GPU-made (mapped, bit-exact - probe_std's zero diff; the D
+    // stage quantizes them before the doorbell, so xlseq covers them).  The jobs point straight
+    // at the mapped rows - zero host compute, zero copy.  STRATA_ACT_FALLBACK=1 keeps the old
+    // host quantization (the A/B arm); STRATA_ACT_CHECK memcmps GPU rows vs the host reference
+    // (zero-row guard included - the mod5 lesson).
+    static const bool act_fallback = std::getenv("STRATA_ACT_FALLBACK") != nullptr;
+    static const bool act_check = std::getenv("STRATA_ACT_CHECK") != nullptr;
+    const uint8_t* act0 = (const uint8_t*) d.lat_act0;
+    // DESIGN-4's GPU rows are ALWAYS Q8_0 (verify.cpp quantize_q8_0_rows), but this layer's
+    // blobs may dot against another activation format (Q3_K -> ggml-cpu's Q8_K, 292 B per
+    // 256 values): a non-Q8_0 layer must not consume them - the bytes would be misread and
+    // the row stride would bleed into the next row.  Only a layer whose own act_row is the
+    // Q8_0 one takes the GPU-made rows; the rest fall back to the host quantizer.
+    const size_t act_q8_0_row = (size_t) (ELL / 32) * 34;
+    const bool act_gpu = act0 != nullptr && !act_fallback && act_row == act_q8_0_row;
+    act.assign((size_t) ent_t.size() * act_row, 0);
+    if (act_gpu) {
+        for (size_t j = 0; j < ent_t.size(); ++j) {
+            const uint8_t* src = act0 + ((size_t) ent_t[j] * (size_t) G + (size_t) ent_g[j]) * act_row;
+            if (act_check) {   // the GPU-vs-host probe, first diff only, zero-head guard
+                static std::atomic<int> act_diffs{0};
+                static thread_local std::vector<uint8_t> act_ref;
+                act_ref.assign(act_row, 0);
+                native_quant_act(f_nr, xl + ((size_t) ent_t[j] * (size_t) G + (size_t) ent_g[j]) * (size_t) ELL,
+                                 act_ref.data());
+                const uint8_t* a = act_ref.data();
+                if (a[0] == 0 && a[1] == 0 && a[2] == 0 && a[3] == 0)
+                    if (act_diffs.fetch_add(1) < 8)
+                        std::fprintf(stderr, "ACTCHECK j=%zu: GPU ZERO HEAD\n", j);
+                if (std::memcmp(a, src, act_row) != 0)
+                    for (size_t k = 0; k < act_row; ++k)
+                        if (a[k] != src[k]) {
+                            if (act_diffs.fetch_add(1) < 8)
+                                std::fprintf(stderr, "ACTCHECK j=%zu byte %zu: host %02x vs gpu %02x\n", j, k, a[k], src[k]);
+                            break;
+                        }
+            }
+            std::memcpy(act.data() + j * act_row, src, act_row);
+        }
+    } else {
+        auto* const tr = ggml_get_type_traits_cpu((ggml_type) f_nr.gu_act);
+        auto const ff = tr->from_float;
+        for (size_t j = 0; j < ent_t.size(); ++j) {
+            const float* src = xl + ((size_t) ent_t[j] * (size_t) G + (size_t) ent_g[j]) * (size_t) ELL;
+            ff(src, act.data() + j * act_row, (int64_t) ELL);
+        }
+    }
+    const double t_quant_ms = (double) std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count() / 1e6;   // DIAGA: relative marker
+    int64_t t_blob_ns = 0;
+    for (size_t i0 = 0; i0 < ent_t.size(); ++i0) {
+        if (taken[i0]) continue;
+        const int e = ent_e[i0];
+        ExpertJobMulti jb{};
+        const auto tb0 = std::chrono::steady_clock::now();
+        jb.blob = d.src->blob(l, e);
+        t_blob_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - tb0).count();
+        if (jb.blob == nullptr) { d.failed = true; d.fail = "the expert source could not produce a blob"; d.fail_layer = l; d.fail_expert = e; ++d.missing; return; }
+        for (size_t i = i0; i < ent_t.size() && jb.nt < MAXT; ++i) {
+            if (taken[i] || ent_e[i] != e) continue;
+            taken[i] = 1;
+            jb.nact[jb.nt] = act.data() + i * act_row;
+            jb.out[jb.nt] = lh.data() + i * (size_t) ELL;
+            ++jb.nt;
+        }
+        jobs.push_back(jb);
+    }
+    if (std::getenv("STRATA_DIAG_A") != nullptr) {
+        static std::atomic<int64_t> dwin{0}, djobs{0}, dent{0};
+        int64_t ent_sum = 0;
+        for (const auto& jb : jobs) ent_sum += jb.nt;
+        dwin.fetch_add(1, std::memory_order_relaxed);
+        djobs.fetch_add((int64_t) jobs.size(), std::memory_order_relaxed);
+        dent.fetch_add(ent_sum, std::memory_order_relaxed);
+        if (dwin.load(std::memory_order_relaxed) % 48 == 0)
+            std::fprintf(stderr, "DIAGA win=%lld jobs=%.1f entries=%.1f\n",
+                         (long long) dwin.load(), (double) djobs.load() / dwin.load(),
+                         (double) dent.load() / dwin.load());
+    }
+    const double t_a0_ms = (double) std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count() / 1e6;   // PROBE-OTHER: jb end
+    d.pool->run_split_multi_native(f, jobs.data(), (int) jobs.size(), NativeArithmetic::Default);
+    const double t_a1_ms = (double) std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count() / 1e6;   // DIAGA: A wall
+    if (s_pool_trace) std::fprintf(stderr, "POOL-A-END l=%d\n", (int) l);
+
+    // ---- U: contribution[j] = U[g] . q8_1(h_j): one matvec per used group over its entries (mode 7)
+    static thread_local std::vector<uint8_t> hq;
+    static thread_local std::vector<const void*> flat_act;
+    static thread_local std::vector<float*> flat_out;
+    static thread_local std::vector<ExpertPool::LatentMatvec> mvs;
+    hq.resize(xlq_row * ent_t.size());
+    for (size_t j = 0; j < ent_t.size(); ++j) lat_quant_q8_1(lh.data() + j * (size_t) ELL, (int) ELL, hq.data() + j * xlq_row);
+    if (s_pool_trace) std::fprintf(stderr, "POOL-HQ-END l=%d\n", (int) l);
+    // knife-0 (STRATA_LATENT_U_GPU=1): skip the CPU U matvec (mode 7); the GPU computes U from this hq.
+    static const bool u_gpu = [] { const char* v = std::getenv("STRATA_LATENT_U_GPU"); return v != nullptr && std::atoi(v) != 0; }();
+    { static std::atomic<int> pn{0}; if (pn.fetch_add(1, std::memory_order_relaxed) < 3)
+      std::fprintf(stderr, "K0PROBE u_gpu=%d LUGPU=%s nent=%zu n_tok=%lld k=%lld\n",
+                   (int) u_gpu, std::getenv("STRATA_LATENT_U_GPU") ? std::getenv("STRATA_LATENT_U_GPU") : "(null)",
+                   ent_t.size(), (long long) n_tok, (long long) k); std::fflush(stderr); }
+    if (const char* hqd = std::getenv("STRATA_HQ_DUMP")) {   // knife-0 debug: the hq rows this group computed
+        static std::atomic<int> hqn{0};
+        if (hqn.fetch_add(1, std::memory_order_relaxed) < 2) {
+            FILE* f = std::fopen(hqd, "ab");
+            if (f != nullptr) {
+                std::fwrite(hq.data(), 1, hq.size(), f);
+                std::fclose(f);
+            }
+        }
+    }
+    if (u_gpu) {
+        uint8_t* lhq = (uint8_t*) out;   // m_ymiss_ reinterpreted: Q8_1, routed order (xlq_row per entry)
+        { static std::atomic<int> env_n{0}; if (env_n.fetch_add(1, std::memory_order_relaxed) < 2)
+          std::fprintf(stderr, "DIAGHQ-ENV u_gpu=1 LUGPU=%s DIAGHQ=%s n_tok=%lld k=%lld\n",
+                       std::getenv("STRATA_LATENT_U_GPU") ? std::getenv("STRATA_LATENT_U_GPU") : "(null)",
+                       std::getenv("STRATA_DIAG_HQ") ? std::getenv("STRATA_DIAG_HQ") : "(null)",
+                       (long long) n_tok, (long long) k); std::fflush(stderr); }
+        std::memset(lhq, 0, (size_t) n_tok * (size_t) k * xlq_row);   // skipped (kind=-2) rows -> zero hq -> zero U
+        for (size_t j = 0; j < ent_t.size(); ++j) {
+            const int r = ent_i[j];
+            std::memcpy(lhq + (size_t) r * xlq_row, hq.data() + j * xlq_row, xlq_row);
+        }
+        static std::atomic<int> diaghq_n{0};
+        if (diaghq_n.fetch_add(1, std::memory_order_relaxed) < 5 && !ent_t.empty()) {
+            const uint8_t* src = hq.data();
+            const uint8_t* dst = lhq + (size_t) ent_i[0] * xlq_row;
+            const int cmp = std::memcmp(src, dst, xlq_row);
+            const uint16_t d = *(const uint16_t*) dst, s = *(const uint16_t*) (dst + 2);
+            const bool nan_d = (d & 0x7C00) == 0x7C00 && (d & 0x3FF) != 0;
+            const bool nan_s = (s & 0x7C00) == 0x7C00 && (s & 0x3FF) != 0;
+            std::fprintf(stderr, "DIAGHQ nent=%zu out=%p tb_off_bytes=%lld ent_i0=%d cmp=%d d=0x%04x(nan=%d) s=0x%04x(nan=%d) q0..3=%d,%d,%d,%d\n",
+                         ent_t.size(), (const void*) out, (long long) (ent_i[0] * xlq_row), ent_i[0], cmp,
+                         d, (int) nan_d, s, (int) nan_s,
+                         (int) (int8_t) dst[4], (int) (int8_t) dst[5], (int) (int8_t) dst[6], (int) (int8_t) dst[7]);
+            std::fflush(stderr);
+        }
+        d.multi_entries += (int64_t) ent_t.size();
+        return;
+    }
+    mvs.clear();
+    flat_act.reserve(ent_t.size());
+    flat_out.reserve(ent_t.size());
+    int mv_base[64];
+    for (int g = 0; g < G; ++g) {
+        mv_base[g] = (int) flat_act.size();
+        if (g >= 64 || !used[g]) continue;
+        for (size_t j = 0; j < ent_t.size(); ++j) {
+            if (ent_g[j] != g) continue;
+            flat_act.push_back(hq.data() + j * xlq_row);
+            flat_out.push_back(out + (size_t) ent_i[j] * (size_t) H);
+        }
+    }
+    for (int g = 0; g < G; ++g) {
+        if (g >= 64 || !used[g]) continue;
+        const int i0 = mv_base[g];
+        const int i1 = g + 1 < G ? mv_base[g + 1] : (int) flat_act.size();
+        if (i1 <= i0) continue;
+        ExpertPool::LatentMatvec mv{};
+        mv.w = U + (size_t) g * (size_t) H * u_row;
+        mv.row_bytes = u_row;
+        mv.nrows = (int) H;
+        mv.ncols = (int) ELL;
+        mv.nt = i1 - i0;
+        mv.act = flat_act.data() + i0;
+        mv.out = flat_out.data() + i0;
+        mvs.push_back(mv);
+    }
+    const double t_u1_ms = (double) std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count() / 1e6;   // DIAGA: U wall
+    static std::atomic<double> s_ur{0};
+    const auto ur0 = std::chrono::steady_clock::now();
+    d.pool->run_latent_rows(mvs.data(), (int) mvs.size());
+}
+
 void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
                                 float* out, strata::kernels::cpu::NativeArithmetic arithmetic) {
     using namespace strata::kernels::cpu;
     if (d.failed) return;
+    d.lat_xlq = strata::core::latent_xl_current();      // this window's D rows (null: not latent)
+    d.lat_xlseq = strata::core::latent_xlseq_current();
+    d.lat_act0 = strata::core::latent_act0_current();   // DESIGN-4: the D rows as Q8_0, GPU-made
     if (n_tok < 1 || n_tok > strata::kernels::kWindowMaxT) {
         d.failed = true;
         d.fail = "a verify window has more tokens than the multi-token expert kernel takes";
@@ -5155,7 +5458,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     }
     if (d.peer != nullptr) {                 // multi-GPU: start the second GPU's share before the CPU's own work
         std::string perr;
-        if (!d.peer->launch(d.layers, x_f, ids, n_tok, k, kind, perr, out)) {
+        const bool pok = d.latent ? d.peer->launch_latent(d.layers, (const float*) d.lat_xlq, d.lat_xlseq, ids, n_tok, k,
+                                                          kind, perr, out)
+                                  : d.peer->launch(d.layers, x_f, ids, n_tok, k, kind, perr, out);
+        if (!pok) {
             std::fprintf(stderr, "strata: %s (layer %lld)\n", perr.c_str(), (long long) d.layers);
             d.failed = true;
             d.fail = "the peer GPU's experts could not be launched";
@@ -5186,6 +5492,57 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             published = ids[i] < 0 || ids[i] >= d.n_expert ||
                         d.dres_check[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] < 0;
         if (!published) ++d.stale_x;
+    }
+    // latent MoE: the CPU share runs the A-blob experts on the host (D -> A -> U), and a helper's A-only rows must be
+    // collected here whether or not any CPU expert is left: they are written on the helper and land in `out` only at
+    // its finish, so entering this block only for `any_cpu` left the primary's U stage reading another pass's rows.
+    if (d.latent && (any_cpu || d.remote_count > 0 || d.peer != nullptr)) {
+        static thread_local std::vector<int64_t> lmiss;
+        static thread_local std::vector<uint8_t> lmiss_mark;   // one pass, no std::find scan
+        lmiss.clear();
+        if (lmiss_mark.size() < (size_t) d.n_expert) lmiss_mark.assign((size_t) d.n_expert, 0);
+        for (int64_t i = 0; i < n; ++i)
+            if (kind[i] == -1) {
+                const int32_t e = ids[i];
+                if (e < 0 || e >= d.n_expert || lmiss_mark[(size_t) e]) continue;
+                lmiss_mark[(size_t) e] = 1;
+                lmiss.push_back(e);
+            }
+        if (!lmiss.empty()) d.src->prefetch(d.layers, lmiss.data(), (int64_t) lmiss.size());
+        for (const int64_t e : lmiss) lmiss_mark[(size_t) e] = 0;   // the scratch resets for the next call
+        for (int64_t i = 0; i < n; ++i)   // STRATA_ROUTE_TAIL_SKIP: a skipped entry's row is zero (the merge copies it)
+            if (kind[i] == -2) std::memset(out + (size_t) i * (size_t) d.lat_H, 0, (size_t) d.lat_H * sizeof(float));
+        const auto l0 = std::chrono::steady_clock::now();
+        latent_cpu_run(d, x_f, ids, n_tok, k, kind, out);
+        d.ms_run += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - l0).count();
+        if (d.plan != nullptr) d.plan->cpu_jobs = (int) lmiss.size();
+        d.multi_misses += (int64_t) lmiss.size();
+        for (int64_t i = 0; i < n; ++i) {
+            const int64_t e = ids[i];
+            if (e >= 0 && e < d.n_expert) d.job_of[(size_t) e] = -1;
+        }
+        if (d.remote_count > 0) {   // a helper's latent rows (kind==2) likewise, before the window reads them
+            static thread_local std::string remote_error;
+            for (int r = 0; r < d.remote_count; ++r)
+                if (!d.remote[r]->finish(out, remote_error)) {
+                    d.failed = true;
+                    d.fail = remote_error.c_str();
+                    d.fail_layer = d.layers;
+                    return;
+                }
+        }
+        if (d.peer != nullptr) {   // the peer's latent rows (kind==2) must land before the window reads them
+            std::string perr;
+            if (!d.peer->finish(out, perr)) {
+                d.failed = true;
+                d.fail = perr.c_str();
+                d.fail_layer = d.layers;
+                return;
+            }
+        }
+        ++d.layers;
+        d.experts += n_tok * k;
+        return;
     }
     const auto c1 = std::chrono::steady_clock::now();
     if (any_cpu) {

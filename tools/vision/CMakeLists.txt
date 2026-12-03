@@ -47,8 +47,11 @@ set(LLAMA_CURL OFF CACHE BOOL "" FORCE)
 if(STRATA_PORTABLE)
   set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
   set(GGML_OPENMP OFF CACHE BOOL "" FORCE)        # no vcomp140.dll / libgomp needed on the user's PC
-  foreach(_f GGML_AVX GGML_AVX2 GGML_FMA GGML_F16C GGML_BMI2)
-    set(${_f} ON CACHE BOOL "" FORCE)
+  # Ivy Bridge 基线（V100 远程机 Xeon E5-2696 v2）：SSE4.2/AVX/F16C，无 AVX2/FMA/BMI2
+  set(GGML_AVX ON CACHE BOOL "" FORCE)
+  set(GGML_F16C ON CACHE BOOL "" FORCE)
+  foreach(_f GGML_AVX2 GGML_FMA GGML_BMI2)
+    set(${_f} OFF CACHE BOOL "" FORCE)
   endforeach()
   # nothing above AVX2 either, even when a -D asks for it (a 9900K or a Zen 3 has neither AVX-512 nor AVX-VNNI)
   foreach(_f GGML_AVX512 GGML_AVX512_VBMI GGML_AVX512_VNNI GGML_AVX512_BF16 GGML_AVX_VNNI
